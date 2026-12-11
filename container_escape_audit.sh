@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# container_escape_audit.sh  —  v4.8.5
+# container_escape_audit.sh  —  v4.8.8
 # Copyright (c) 2026 Liam Romanis
 #
 # Licence: Creative Commons Attribution-NonCommercial 4.0 International
@@ -70,7 +70,7 @@ QUIET=false
 NO_REPORT=false
 DUMP_STATE=false
 CHECK_UPDATES=false
-SCRIPT_VERSION="4.8.5"
+SCRIPT_VERSION="4.8.8"
 REPORT_NAME_BASE="container_escape_report"   # default base name; overridable via --report-name
 REPORT_FILE=""                                 # left empty until after arg parsing unless --report is given explicitly
 REPORT_FILE_EXPLICIT=false                     # true only if --report set the filename verbatim
@@ -2894,6 +2894,20 @@ check_kvm_arm64_vgic_its() {
 # three-state detection signal instead of inventory-only. Read-only: reads
 # binaries and runs '<bin> --version'; never eval's output, never writes.
 # ---------------------------------------------------------------------------
+# _runtime_rootless_state — best-effort "is this a rootless/userns-remapped
+# runtime?" signal from /proc/self/uid_map. Echoes: rootless | root | unknown.
+# A rootless runc is unaffected by CVE-2026-119101 and many runtime escapes.
+_runtime_rootless_state() {
+  [[ -r /proc/self/uid_map ]] || { echo unknown; return; }
+  local inside outside count
+  read -r inside outside count < /proc/self/uid_map 2>/dev/null
+  # empty map => init userns (real root, no remap); identity 0->0 => real root.
+  if [[ -z "$inside" ]]; then echo root; return; fi
+  if [[ "$inside" == "0" && "$outside" == "0" ]]; then echo root; return; fi
+  # container uid 0 maps to a non-zero host uid (or no 0-mapping) => remapped/rootless
+  echo rootless
+}
+
 check_runtime_versions() {
   hdr "52. Container runtime versions (best-effort)"
 
@@ -2984,6 +2998,50 @@ check_runtime_versions() {
     else
       ok "runc ${runc_ver} (${runc_bin}) is at or above 1.1.12 — past the runc escape fixes tracked here"
     fi
+
+    # CVE-2026-119101 — CRIU checkpoint/restore external-mount symlink.
+    # Fixed per branch: 1.3.7 / 1.4.4 / 1.5.3 / 1.6.0-rc.2 (1.1.x/1.2.x: no backport).
+    # sort -V mis-ranks 1.6.0 below 1.6.0-rc.2, so the 1.6 branch is handled explicitly.
+    local _mmp119="${runc_ver%%-*}" _mm119 _v119101=no _cb _criu119=""
+    _mm119=$(printf '%s' "$_mmp119" | cut -d. -f1,2)
+    case "$_mm119" in
+      0.*|1.0|1.1|1.2) _v119101=yes ;;                       # pre-1.3: no backport -> vulnerable
+      1.3) _ver_lt "$_mmp119" "1.3.7" && _v119101=yes ;;
+      1.4) _ver_lt "$_mmp119" "1.4.4" && _v119101=yes ;;
+      1.5) _ver_lt "$_mmp119" "1.5.3" && _v119101=yes ;;
+      1.6) [[ "$runc_ver" =~ ^1\.6\.0-rc\.?1$ ]] && _v119101=yes ;;   # only rc.1; rc.2+/release fixed
+      *) _v119101=no ;;                                       # 1.7+ fixed
+    esac
+    if [[ "$_v119101" == yes ]]; then
+      RUNC_VERDICT_CVE_2026_119101="vulnerable"
+      local _rootless119; _rootless119="$(_runtime_rootless_state)"
+      local _rootless_note=""
+      [[ "$_rootless119" == rootless ]] && _rootless_note=" MITIGATION: /proc/self/uid_map suggests a rootless/userns-remapped runtime — rootless runc is NOT affected by CVE-2026-119101, so this is likely a false positive (confirm the node's runc runs rootless)."
+      for _cb in /usr/sbin/criu /usr/bin/criu /usr/local/sbin/criu /usr/local/bin/criu; do
+        [[ -x "$_cb" ]] && { _criu119="$_cb"; break; }
+      done
+      [[ -z "$_criu119" ]] && command -v criu >/dev/null 2>&1 && _criu119="$(command -v criu)"
+      if [[ -n "$_criu119" ]]; then
+        crit "runc ${runc_ver} is vulnerable to CVE-2026-119101 (CRIU restore host-path bind-mount) AND CRIU is present (${_criu119})"
+        add_finding "runc_cve_2026_119101" "HIGH" \
+          "Vulnerable runc ${runc_ver} + CRIU present — CVE-2026-119101 (checkpoint-restore container isolation break)" \
+          "The reachable runc (${runc_ver} at ${runc_bin}) predates the CVE-2026-119101 fix for its branch (1.3.7 / 1.4.4 / 1.5.3 / 1.6.0-rc.2; 1.1.x/1.2.x have no backport). CRIU is installed (${_criu119}), so the checkpoint/restore path is available. A malicious image whose symlink name embeds ']:' shifts runc's mnt[KEY]:VAL CRIU boundary so a restore bind-mounts an attacker-chosen host path read-write with runc running as root." \
+          "Container isolation break to host filesystem access: restoring a checkpointed container built from an untrusted image mounts a host path read-write into the container as root. Needs a checkpoint restore (runc restore / docker start --checkpoint / podman restore / containerd/CRI-O restore) of an untrusted-image container; rootless runc unaffected." \
+          "Definitive version match on a reachable runc with CRIU present; exposure is realised on a checkpoint restore of an untrusted-image container.${_rootless_note}" \
+          "Upgrade runc to 1.3.7 / 1.4.4 / 1.5.3 / 1.6.0-rc.2 (1.1.x/1.2.x -> 1.3.7+). Until patched, do not checkpoint/restore containers from untrusted images. Verify with 'runc --version'. Rootless runc is unaffected (rootless-runtime state here: ${_rootless119})."
+      else
+        warn "runc ${runc_ver} is vulnerable to CVE-2026-119101, but CRIU was not found on the checked paths (lower exposure — the restore path needs CRIU)"
+        add_finding "runc_cve_2026_119101" "MEDIUM" \
+          "Vulnerable runc ${runc_ver} — CVE-2026-119101 (CRIU restore); CRIU not detected here" \
+          "The reachable runc (${runc_ver} at ${runc_bin}) predates the CVE-2026-119101 fix (1.3.7 / 1.4.4 / 1.5.3 / 1.6.0-rc.2). CRIU was not found on the paths checked, so the checkpoint/restore attack path is not available from this context — but CRIU may be installed on the node outside this view." \
+          "If CRIU is used for checkpoint/restore, a restore of an untrusted-image container bind-mounts an attacker-chosen host path read-write as root. Without CRIU the bug is not reachable." \
+          "Definitive version match; severity reduced because CRIU was not detected (confirm on the node).${_rootless_note}" \
+          "Upgrade runc to 1.3.7 / 1.4.4 / 1.5.3 / 1.6.0-rc.2 regardless. If CRIU/checkpoint-restore is unused, exposure is minimal. Rootless runc is unaffected (rootless-runtime state here: ${_rootless119})."
+      fi
+    else
+      RUNC_VERDICT_CVE_2026_119101="fixed-or-na"
+      ok "runc ${runc_ver} is at/above the CVE-2026-119101 fix for its branch (1.3.7 / 1.4.4 / 1.5.3 / 1.6.0-rc.2)"
+    fi
   fi
 
   # --- containerd ---------------------------------------------------------
@@ -3030,6 +3088,28 @@ check_runtime_versions() {
       fi
     else
       info "containerd ${ctr_ver} reachable at ${ctr_bin} — branch outside the 1.7-2.3 CRI-cluster table; verify against CVE-2026-50195 et al. and CVE-2026-46680 (fixed 1.7.32/2.0.9/2.2.4/2.3.1) manually"
+    fi
+    # CVE-2026-95839 — malformed-digest image-pull DoS (fixed 2.2.10 / 2.3.7 / 2.4.2;
+    # higher than the CRI-cluster fixes, so a CRI-cluster-patched build can still be affected).
+    local _ctr95_fix=""
+    case "${ctr_ver%.*}" in
+      2.2) _ctr95_fix="2.2.10" ;;
+      2.3) _ctr95_fix="2.3.7"  ;;
+      2.4) _ctr95_fix="2.4.2"  ;;
+    esac
+    if [[ -n "$_ctr95_fix" ]]; then
+      if _ver_lt "$ctr_ver" "$_ctr95_fix"; then
+        warn "containerd ${ctr_ver} predates the CVE-2026-95839 DoS fix ${_ctr95_fix}"
+        add_finding "runtime_containerd_cve_2026_95839" "MEDIUM" \
+          "containerd ${ctr_ver} vulnerable to CVE-2026-95839 (malformed-digest image-pull DoS)" \
+          "A containerd binary reachable from this context reports ${ctr_ver} (${ctr_bin}), which predates the ${_ctr95_fix} fix for its branch. A crafted image with a child descriptor carrying the io.containerd.manifest.subject annotation and a malformed digest crashes the daemon on pull. Definitive version match (not inventory-only)." \
+          "Denial of service on the container runtime. In Kubernetes, kubelet retries repeatedly trigger the crash, looping it into a worker-node disruption. Not an escape or code execution." \
+          "Definitive where the reachable binary is the node's active containerd. Impact is availability only." \
+          "Upgrade containerd to 2.2.10 / 2.3.7 / 2.4.2 (containerd.io 2.4.2+). Restrict image sources to trusted registries; monitor for containerd crash / kubelet restart loops. Verify with 'containerd --version' on the node." \
+          "containerd=${ctr_ver} branch=${ctr_ver%.*} cve_2026_95839 fix=${_ctr95_fix}"
+      else
+        ok "containerd ${ctr_ver} is at/above the CVE-2026-95839 DoS fix ${_ctr95_fix}"
+      fi
     fi
   fi
 
@@ -5981,6 +6061,515 @@ check_sshole() {
 }
 
 check_sshole
+
+
+# ---------------------------------------------------------------------------
+# Check 64 — Kernel usermode-helper write primitives
+# ---------------------------------------------------------------------------
+# The siblings of core_pattern (check 34): kernel features that run an
+# attacker-controlled path as root on the host when their control file is
+# writable from the container and the triggering event fires. All read-only
+# (-w tests + value reads); never writes to any of them.
+check_umh_primitives() {
+  hdr "64. Kernel usermode-helper write primitives (modprobe_path / uevent_helper / binfmt_misc)"
+  local found=no
+
+  # modprobe_path --------------------------------------------------------
+  if [[ -e /proc/sys/kernel/modprobe ]]; then
+    local mp; mp=$(cat /proc/sys/kernel/modprobe 2>/dev/null)
+    if [[ -w /proc/sys/kernel/modprobe ]]; then
+      found=yes; crit "/proc/sys/kernel/modprobe is writable (modprobe_path = '${mp:-?}')"
+      set_state MODPROBE_PATH_WRITABLE yes
+      add_finding "modprobe_path_writable" "CRITICAL" \
+        "Writable /proc/sys/kernel/modprobe (modprobe_path host code execution)" \
+        "The modprobe_path sysctl (currently '${mp:-unknown}') is writable from this container. The kernel runs this program as root on the host whenever it needs to auto-load a module." \
+        "Full host compromise. An attacker points modprobe_path at a script they control, then triggers a module auto-load — the kernel executes the script as root in the host context, escaping the container." \
+        "Set modprobe_path to a root-owned attacker script, then trigger an autoload (e.g. create a socket for an unregistered protocol family, or run a binary with an unknown binfmt) so the kernel calls it. No valid credentials needed. This check does not perform it." \
+        "Ensure /proc/sys is mounted read-only in the container and the container lacks CAP_SYS_ADMIN. Never run with a writable /proc/sys/kernel. Audit for privileged pods and hostPath mounts of /proc." \
+        "modprobe_path='${mp:-?}'; /proc/sys/kernel/modprobe is writable"
+    else
+      ok "/proc/sys/kernel/modprobe not writable (modprobe_path = '${mp:-?}')"
+      set_state MODPROBE_PATH_WRITABLE no
+    fi
+  fi
+
+  # uevent_helper --------------------------------------------------------
+  if [[ -e /sys/kernel/uevent_helper ]]; then
+    local uh; uh=$(cat /sys/kernel/uevent_helper 2>/dev/null)
+    if [[ -w /sys/kernel/uevent_helper ]]; then
+      found=yes; crit "/sys/kernel/uevent_helper is writable (uevent_helper = '${uh:-empty}')"
+      set_state UEVENT_HELPER_WRITABLE yes
+      add_finding "uevent_helper_writable" "CRITICAL" \
+        "Writable /sys/kernel/uevent_helper (uevent usermode-helper host code execution)" \
+        "The legacy uevent_helper (currently '${uh:-empty}') is writable from this container. The kernel runs this program as root on the host on every device uevent." \
+        "Full host compromise. An attacker writes a script path into uevent_helper and triggers a uevent (e.g. via a writable /sys device 'uevent' node), and the kernel runs it as root on the host." \
+        "echo /path/to/attacker/script > /sys/kernel/uevent_helper, then echo change > /sys/.../uevent to fire it. Requires writable sysfs (typically CAP_SYS_ADMIN / privileged). This check does not perform it." \
+        "Mount /sys read-only in containers, drop CAP_SYS_ADMIN, and prefer kernels built without CONFIG_UEVENT_HELPER (empty uevent_helper). Audit privileged pods and hostPath /sys mounts." \
+        "uevent_helper='${uh:-empty}'; /sys/kernel/uevent_helper is writable"
+    else
+      ok "/sys/kernel/uevent_helper present but not writable"
+      set_state UEVENT_HELPER_WRITABLE no
+    fi
+  else
+    info "No /sys/kernel/uevent_helper (kernel built without CONFIG_UEVENT_HELPER, or sysfs not exposed)."
+  fi
+
+  # binfmt_misc register -------------------------------------------------
+  local bfm=/proc/sys/fs/binfmt_misc/register
+  if [[ -e "$bfm" ]]; then
+    if [[ -w "$bfm" ]]; then
+      found=yes; crit "$bfm is writable (binfmt_misc handler registration)"
+      set_state BINFMT_MISC_REGISTER_WRITABLE yes
+      add_finding "binfmt_misc_register_writable" "HIGH" \
+        "Writable /proc/sys/fs/binfmt_misc/register (binfmt_misc host code execution)" \
+        "The binfmt_misc registration interface is writable from this container. It lets a process register an interpreter that the kernel invokes (as root, in the host context with the 'C' credential flag) when a matching binary is executed." \
+        "Host code execution. An attacker registers a handler whose interpreter is an attacker-controlled binary, then triggers execution of a matching file so the kernel runs the interpreter as root on the host." \
+        "Mount a writable binfmt_misc, register a magic+interpreter pointing at an attacker binary, then exec a matching file. Needs CAP_SYS_ADMIN to mount binfmt_misc. This check does not perform it." \
+        "Do not mount binfmt_misc writable in containers; drop CAP_SYS_ADMIN. If unused, keep the binfmt_misc filesystem unmounted." \
+        "$bfm is writable"
+    else
+      ok "$bfm present but not writable"
+      set_state BINFMT_MISC_REGISTER_WRITABLE no
+    fi
+  fi
+
+  [[ "$found" == no ]] && ok "No writable usermode-helper primitives (modprobe_path / uevent_helper / binfmt_misc)."
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 65 — Host block-device node exposure
+# ---------------------------------------------------------------------------
+# A normal unprivileged container's /dev holds only a handful of char devices
+# (null, zero, random, full, tty, ...). A block special file for a host disk
+# means the container can read/write — and mount — the host filesystem: the
+# classic 'mount /dev/sda1 /mnt && chroot /mnt' escape. Read-only: enumerates
+# block nodes with test -b and reads names only; mounts/opens nothing.
+check_host_block_devices() {
+  hdr "65. Host block-device node exposure"
+  local found=""
+  local d base
+  shopt -s nullglob 2>/dev/null
+  for d in /dev/sd* /dev/nvme*n* /dev/vd* /dev/xvd* /dev/dm-* /dev/md* /dev/mmcblk* /dev/mapper/* /dev/disk/by-uuid/* ; do
+    [[ -b "$d" ]] || continue
+    base=$(basename "$d")
+    # skip obvious non-host pseudo devices
+    case "$base" in control) continue ;; esac
+    local acc="present"; [[ -r "$d" ]] && acc="readable"; [[ -w "$d" ]] && acc="writable"
+    found="${found}${found:+ }${base}($acc)"
+  done
+  shopt -u nullglob 2>/dev/null
+
+  if [[ -z "$found" ]]; then
+    ok "No host block-device nodes present in /dev."
+    set_state HOST_BLOCK_DEVICES none
+    return 0
+  fi
+  crit "Host block-device node(s) present in /dev: $found"
+  set_state HOST_BLOCK_DEVICES "$found"
+  add_finding "host_block_device_nodes" "CRITICAL" \
+    "Host block-device node(s) exposed in /dev: $found" \
+    "Block special files for host storage are present in this container's /dev. A container normally has no host block devices; their presence implies a privileged container, a permissive device cgroup, or a hostPath/-v /dev mount." \
+    "Full host compromise. The container can read or write the host's raw disk and mount the host root filesystem, bypassing all namespace isolation — operationally equivalent to root on the node." \
+    "mount /dev/sda1 /mnt && chroot /mnt (or 'dd if=/dev/sda ...' to read/modify host data). Automated tools (deepce, CDK) detect and perform this. This check only enumerates the nodes; it does not open or mount them." \
+    "Do not run privileged containers; set a restrictive device cgroup (default-deny); never mount host /dev or host block devices into pods. Audit: kubectl get pods -A -o json | jq '.items[]|select(.spec.containers[].securityContext.privileged==true)'." \
+    "Block nodes in /dev: $found"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 66 — Shared process namespace / inter-container visibility
+# ---------------------------------------------------------------------------
+# Kubernetes shareProcessNamespace:true (or docker --pid=container:...) puts
+# sibling containers in one PID namespace: each can see, signal, ptrace and
+# read /proc/<pid>/{mem,environ,root} of the others — a lateral path to their
+# secrets. Distinct from hostPID (check 3). Heuristic + honest 'likely'.
+check_shared_pid_namespace() {
+  hdr "66. Shared process namespace / inter-container visibility"
+  [[ -r /proc/1/comm ]] || { info "Cannot read /proc (procfs restricted); skipping."; return 0; }
+
+  # hostPID is check 3's job — if PID 1 looks like a host init, defer to it.
+  local pid1; pid1=$(cat /proc/1/comm 2>/dev/null)
+  case "$pid1" in
+    systemd|init|systemd-*) info "PID 1 is '$pid1' (host init?) — host-PID is covered by check 3; not flagging shareProcessNamespace."; set_state SHARE_PID_NS deferred-to-hostpid; return 0 ;;
+  esac
+
+  # pause/sandbox as PID 1 is the strong signal of a shared-namespace pod.
+  local pause=no
+  case "$pid1" in pause|pause.*) pause=yes ;; esac
+  [[ "$pause" == no && -r /proc/1/cmdline ]] && { tr '\0' ' ' < /proc/1/cmdline 2>/dev/null | grep -qiE '/pause( |$)|/pause$' && pause=yes; }
+
+  # Count distinct container cgroup paths among visible userland PIDs.
+  local our_cg; our_cg=$(sed -n '1p' /proc/self/cgroup 2>/dev/null)
+  local -A cgset=(); local p cg others=0
+  for p in /proc/[0-9]*; do
+    [[ -r "$p/cgroup" ]] || continue
+    cg=$(sed -n '1p' "$p/cgroup" 2>/dev/null)
+    [[ -z "$cg" ]] && continue          # kernel threads have empty/root cgroup
+    cgset["$cg"]=1
+    [[ "$cg" != "$our_cg" ]] && others=$((others+1))
+  done
+  local distinct=${#cgset[@]}
+
+  if [[ "$pause" == yes || "$distinct" -gt 1 ]]; then
+    warn "Shared process namespace LIKELY (pause-as-PID1=$pause; distinct container cgroups visible=$distinct; foreign processes=$others)"
+    set_state SHARE_PID_NS likely
+    add_finding "shared_process_namespace" "MEDIUM" \
+      "Shared process namespace — sibling containers are visible in this PID namespace" \
+      "This container is not in the host PID namespace, but processes belonging to other containers are visible in its PID namespace (pause-as-PID1=$pause, distinct container cgroups=$distinct). This is Kubernetes shareProcessNamespace:true or docker --pid=container:<id>." \
+      "Lateral movement between containers in the pod: an attacker can signal, ptrace and read /proc/<pid>/mem and /proc/<pid>/environ of sibling containers, extracting their secrets, tokens and in-memory data, and can interact with their root filesystem via /proc/<pid>/root." \
+      "cat /proc/<sibling_pid>/environ, or ptrace/inject into a sibling process, to steal its credentials. No host escape by itself, but full cross-container compromise within the pod." \
+      "Remove shareProcessNamespace: true unless genuinely required; if required, ensure every container in the pod is equally trusted, runs as non-root, and sets no_new_privs. Keep secrets out of process environments and memory where possible." \
+      "pause_pid1=$pause; distinct_container_cgroups=$distinct; foreign_processes=$others"
+  else
+    ok "No sibling-container processes visible (own PID namespace; distinct cgroups=$distinct)."
+    set_state SHARE_PID_NS no
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 67 — Host D-Bus / systemd private socket exposure
+# ---------------------------------------------------------------------------
+# A host system D-Bus or systemd private socket mounted into the container is
+# a direct escape: D-Bus/systemd methods can start a unit or run a command as
+# root on the host. Read-only: tests for socket files only.
+check_host_ipc_sockets() {
+  hdr "67. Host D-Bus / systemd private socket exposure"
+  local found=""
+  local s
+  for s in /run/dbus/system_bus_socket /var/run/dbus/system_bus_socket /run/systemd/private /run/systemd/system/notify /run/systemd/notify; do
+    [[ -S "$s" ]] && found="${found}${found:+ }${s}"
+  done
+  if [[ -z "$found" ]]; then
+    ok "No host D-Bus / systemd private sockets present."
+    set_state HOST_IPC_SOCKETS none
+    return 0
+  fi
+  crit "Host D-Bus / systemd socket(s) present: $found"
+  set_state HOST_IPC_SOCKETS "$found"
+  add_finding "host_dbus_systemd_socket" "HIGH" \
+    "Host D-Bus / systemd socket(s) exposed in container: $found" \
+    "A host system D-Bus bus socket or systemd private/notify socket is reachable from this container (typically via a hostPath or -v mount of /run). These sockets expose privileged host service-management APIs." \
+    "Container escape to host root. Via the system bus an attacker can call systemd (org.freedesktop.systemd1) to start a transient unit, or call other privileged services (e.g. to run a command, write a file, or manage packages) as root on the host." \
+    "busctl --address=unix:path=/run/dbus/system_bus_socket call ... StartTransientUnit (or systemd-run against the private socket) to execute a payload as root on the host. This check only detects the socket; it issues no calls." \
+    "Never mount the host's /run/dbus or /run/systemd into containers. If a service bus is needed, broker it through a constrained API. Audit hostPath mounts of /run and /var/run." \
+    "Sockets: $found"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 68 — Writable container root filesystem
+# ---------------------------------------------------------------------------
+# readOnlyRootFilesystem is a core hardening control. A writable rootfs lets an
+# attacker tamper with binaries/config for persistence and privilege gain.
+# Read-only: parses mount options from /proc/self/mountinfo (no write probe).
+check_rootfs_readonly() {
+  hdr "68. Writable container root filesystem"
+  [[ -r /proc/self/mountinfo ]] || { info "Cannot read /proc/self/mountinfo; skipping."; return 0; }
+  local opts; opts=$(awk '$5=="/"{o=$6} END{print o}' /proc/self/mountinfo)
+  if [[ -z "$opts" ]]; then
+    info "Could not determine root mount options."
+    set_state ROOTFS_WRITABLE unknown
+    return 0
+  fi
+  case ",$opts," in
+    *,ro,*)
+      ok "Root filesystem is mounted read-only (readOnlyRootFilesystem effective)."
+      set_state ROOTFS_WRITABLE no ;;
+    *)
+      warn "Root filesystem is mounted read-write (readOnlyRootFilesystem not set)"
+      set_state ROOTFS_WRITABLE yes
+      add_finding "rootfs_writable" "MEDIUM" \
+        "Writable container root filesystem (readOnlyRootFilesystem not set)" \
+        "The container root filesystem is mounted read-write (mount options: $opts). The securityContext.readOnlyRootFilesystem control is not in effect." \
+        "A foothold in the container can modify on-disk binaries, libraries, cron entries, service-account token caches and startup files for persistence, and can stage tooling — raising the impact of any other finding here and easing privilege escalation." \
+        "A compromised process overwrites an in-image binary or drops a payload on the writable rootfs. Not an escape by itself, but a force-multiplier for the other findings." \
+        "Set securityContext.readOnlyRootFilesystem: true and mount explicit emptyDir/volume for the few paths that genuinely need to be writable (/tmp, caches). Pair with runAsNonRoot and a dropped capability set." \
+        "root mount options: $opts"
+      ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 69 — /proc/sysrq-trigger writability
+# ---------------------------------------------------------------------------
+# A writable sysrq-trigger lets a container issue magic SysRq commands to the
+# host kernel: reboot, crash, kill-all, remount. Primarily a host-wide DoS.
+# Read-only: -w test plus reading the sysrq mask.
+check_sysrq_trigger() {
+  hdr "69. /proc/sysrq-trigger writability"
+  if [[ ! -e /proc/sysrq-trigger ]]; then
+    ok "/proc/sysrq-trigger not present."
+    set_state SYSRQ_TRIGGER_WRITABLE absent
+    return 0
+  fi
+  local mask="?"; [[ -r /proc/sys/kernel/sysrq ]] && mask=$(cat /proc/sys/kernel/sysrq 2>/dev/null)
+  if [[ -w /proc/sysrq-trigger ]]; then
+    warn "/proc/sysrq-trigger is writable (kernel.sysrq mask = $mask)"
+    set_state SYSRQ_TRIGGER_WRITABLE yes
+    add_finding "sysrq_trigger_writable" "MEDIUM" \
+      "Writable /proc/sysrq-trigger (host-wide denial of service)" \
+      "The magic SysRq trigger is writable from this container (kernel.sysrq mask = $mask). Writing a command here acts on the host kernel, not the container." \
+      "Host-wide denial of service and disruption: an attacker can crash ('c'), reboot ('b'), power off ('o'), kill all tasks ('e'/'i'), or remount-read-only ('u') the entire node, taking down every workload on it. No confidentiality breach, but a single container can halt the node." \
+      "echo c > /proc/sysrq-trigger crashes the host; echo b reboots it immediately. This check performs no write." \
+      "Mount /proc/sysrq-trigger read-only (or mask it) in containers; drop CAP_SYS_ADMIN; set kernel.sysrq to a restrictive value on nodes. Audit hostPath mounts of /proc." \
+      "/proc/sysrq-trigger writable; kernel.sysrq=$mask"
+  else
+    ok "/proc/sysrq-trigger not writable (kernel.sysrq mask = $mask)."
+    set_state SYSRQ_TRIGGER_WRITABLE no
+  fi
+  return 0
+}
+
+check_umh_primitives
+check_host_block_devices
+check_shared_pid_namespace
+check_host_ipc_sockets
+check_rootfs_readonly
+check_sysrq_trigger
+
+
+# ---------------------------------------------------------------------------
+# Check 70 — NVIDIA GPU driver exposure & version (NvRoot / ForgePtr)
+# ---------------------------------------------------------------------------
+# Two NVIDIA open-kernel-module bugs (disclosed 2026-11-12 by Stealthium) let
+# an unprivileged process in a GPU-enabled container reach host root with only
+# access to the NVIDIA device nodes — no privileged container, no CAP_SYS_ADMIN:
+#   NvRoot   (CVE-2026-47591) — GPU-side permission flaw -> page-cache write of
+#                               read-only files. Fixed 610.57.04 / 595.91.07 /
+#                               580.178.04 (per branch).
+#   ForgePtr (CVE-2026-47501) — unchecked handle->pointer -> write primitive.
+#                               Fixed 615.71.09.
+# These are DRIVER-version bugs, so they cannot live in the kernel_version CVE
+# engine; this check reads the NVIDIA driver version directly. Read-only: reads
+# /sys, /proc and (if present) nvidia-smi; opens no GPU device, triggers nothing.
+# NB: NVIDIA backports security fixes across supported branches; exact per-branch
+# fixed versions beyond those above are in NVIDIA's 2026-09-30 bulletin — the
+# verdict below is definitive where the branch fix point is known and otherwise
+# flags "confirm against the bulletin" rather than guessing.
+check_nvidia_gpu_driver() {
+  hdr "70. NVIDIA GPU driver exposure & version (NvRoot CVE-2026-47591 / ForgePtr CVE-2026-47501)"
+  nv_ver_lt() { [[ "$1" == "$2" ]] && return 1; [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$1" ]]; }
+
+  # 1. GPU device exposure --------------------------------------------------
+  local nodes="" n
+  shopt -s nullglob 2>/dev/null
+  for n in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-caps /dev/nvidia-caps/* /dev/nvidia-modeset; do
+    [[ -e "$n" ]] && nodes="${nodes}${nodes:+ }$(basename "$n")"
+  done
+  shopt -u nullglob 2>/dev/null
+  if [[ -z "$nodes" ]]; then
+    ok "No NVIDIA GPU device nodes present — not a GPU-enabled container (NvRoot/ForgePtr not reachable from here)."
+    set_state NVIDIA_GPU_EXPOSED no
+    return 0
+  fi
+  warn "NVIDIA GPU device node(s) exposed to this container: $nodes"
+  set_state NVIDIA_GPU_EXPOSED yes
+  set_state NVIDIA_GPU_NODES "$nodes"
+
+  # 2. driver version -------------------------------------------------------
+  local ver=""
+  if [[ -r /sys/module/nvidia/version ]]; then
+    ver=$(cat /sys/module/nvidia/version 2>/dev/null)
+  elif [[ -r /proc/driver/nvidia/version ]]; then
+    ver=$(grep -oE 'Kernel Module[^0-9]*[0-9]+\.[0-9]+(\.[0-9]+)?' /proc/driver/nvidia/version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)
+  elif command -v nvidia-smi >/dev/null 2>&1; then
+    ver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | tr -d '[:space:]')
+  fi
+  if [[ -z "$ver" ]]; then
+    warn "GPU exposed but NVIDIA driver version is not readable here — confirm against NVIDIA's 2026-09-30 bulletin."
+    set_state NVIDIA_DRIVER_VERSION unknown
+    add_finding "nvidia_gpu_driver_version_unknown" "MEDIUM" \
+      "NVIDIA GPU exposed to container; driver version unreadable (NvRoot / ForgePtr cannot be ruled out)" \
+      "NVIDIA device nodes ($nodes) are present in this container, but the driver version could not be read (/sys/module/nvidia/version, /proc/driver/nvidia/version and nvidia-smi all unavailable)." \
+      "If the host driver predates the fixes, an unprivileged process here can escape to host root via NvRoot (CVE-2026-47591) or ForgePtr (CVE-2026-47501) — no privileged container or CAP_SYS_ADMIN required, only GPU device access." \
+      "Open the exposed NVIDIA device nodes and drive the vulnerable ioctl/mmap paths. This check does not attempt it." \
+      "Determine the host NVIDIA driver version and compare against the fixed releases (ForgePtr: 615.71.09; NvRoot: 610.57.04 / 595.91.07 / 580.178.04, per branch). Upgrade the host display driver. Where GPUs are not needed, do not expose /dev/nvidia* to the container." \
+      "NVIDIA nodes exposed: $nodes; driver version unreadable"
+    return 0
+  fi
+  info "NVIDIA driver version: $ver"
+  set_state NVIDIA_DRIVER_VERSION "$ver"
+  local branch=${ver%%.*}
+
+  # 3. verdict --------------------------------------------------------------
+  # Three container-escape CVE families in the NVIDIA open GPU kernel modules:
+  #   NvRoot family (CVE-2026-47591, and CVE-2026-47597 which shares the SAME
+  #     per-branch fix versions; plus Bad UVM CVE-2026-47595 of the same bulletin)
+  #     — fixed 610.57.04 / 595.91.07 / 580.178.04 / 615.71.09.
+  #   ForgePtr (CVE-2026-47501) — fixed 615.71.09.
+  #   CVE-2026-65152 (Dec 7 2026 bulletin) — fixed 580.196.11 / 595.112.13 /
+  #     620.73.04 (HIGHER than the above, so a ForgePtr/NvRoot-fixed build can
+  #     still be 65152-vulnerable).
+  # NB: this NVIDIA driver escape class is being EXPLOITED IN THE WILD as of
+  # Dec 2026 (NHN Cloud breach: GPU-container escapes into hypervisors).
+  local forgeptr nvroot c65152
+  # ForgePtr: fixed in 615.71.09.
+  if nv_ver_lt "$ver" "615.71.09"; then forgeptr=vuln; else forgeptr=fixed; fi
+  # NvRoot family (also covers CVE-2026-47597): per-branch fix points.
+  if [[ "$branch" =~ ^[0-9]+$ ]]; then
+    if   (( branch >= 616 )); then nvroot=fixed                       # past the whole NvRoot/ForgePtr family
+    elif (( branch == 615 )); then nv_ver_lt "$ver" "615.71.09" && nvroot=vuln || nvroot=fixed
+    elif (( branch == 610 )); then nv_ver_lt "$ver" "610.57.04"  && nvroot=vuln || nvroot=fixed
+    elif (( branch == 595 )); then nv_ver_lt "$ver" "595.91.07"  && nvroot=vuln || nvroot=fixed
+    elif (( branch == 580 )); then nv_ver_lt "$ver" "580.178.04" && nvroot=vuln || nvroot=fixed
+    elif (( branch == 565 || branch == 570 || branch == 575 || branch == 590 )); then nvroot=vuln  # Stealthium: no fix on these
+    else nvroot=unknown
+    fi
+  else
+    nvroot=unknown
+  fi
+  # CVE-2026-65152: fixed 580.196.11 / 595.112.13 / 620.73.04 (only these
+  # branches have published fix points; others => confirm against the bulletin).
+  if [[ "$branch" =~ ^[0-9]+$ ]]; then
+    if   (( branch >= 620 )); then nv_ver_lt "$ver" "620.73.04"  && c65152=vuln || c65152=fixed
+    elif (( branch == 595 )); then nv_ver_lt "$ver" "595.112.13" && c65152=vuln || c65152=fixed
+    elif (( branch == 580 )); then nv_ver_lt "$ver" "580.196.11" && c65152=vuln || c65152=fixed
+    else c65152=unknown   # 565/570/575/590/610/615: 65152 fix point not published for this branch
+    fi
+  else
+    c65152=unknown
+  fi
+  set_state NVIDIA_NVROOT_STATUS "$nvroot"
+  set_state NVIDIA_FORGEPTR_STATUS "$forgeptr"
+  set_state NVIDIA_CVE65152_STATUS "$c65152"
+
+  # ForgePtr finding
+  if [[ "$forgeptr" == vuln ]]; then
+    crit "ForgePtr (CVE-2026-47501): NVIDIA driver $ver < 615.71.09 — container escape to host root"
+    add_finding "cve_2026_47501_forgeptr" "HIGH" \
+      "ForgePtr (CVE-2026-47501): NVIDIA GPU driver $ver is vulnerable (container escape to host root)" \
+      "The NVIDIA open-kernel-module driver ($ver) predates the ForgePtr fix (615.71.09). A missing error check in the event-buffer setup path converts a caller-supplied handle to a kernel pointer without validation, yielding an arbitrary-decrement/write primitive. GPU nodes are exposed to this container: $nodes." \
+      "Container-to-host-root escape. An unprivileged process with GPU device access (no privileged container, no CAP_SYS_ADMIN) corrupts kernel memory and, combined with a KASLR address leak, gains root on the host — collapsing isolation for every workload on the node. NVIDIA CVSS 7.8." \
+      "Open the exposed NVIDIA device nodes, drive the event-buffer ioctl to trigger the unchecked handle->pointer, and build a write primitive; pair with a KASLR leak for the full chain. Stealthium demonstrated host root; no public PoC code as of 2026-11-20. This check does not attempt it." \
+      "Upgrade the host NVIDIA display driver to 615.71.09 or later (confirm the fixed build for your branch / vGPU product in NVIDIA's 2026-09-30 security bulletin). Where GPUs are not required, do not expose /dev/nvidia* into the container; constrain GPU access to trusted, single-tenant nodes." \
+      "driver=$ver branch=$branch forgeptr=vuln (fixed=615.71.09); nodes=$nodes"
+  fi
+  # NvRoot finding
+  if [[ "$nvroot" == vuln ]]; then
+    crit "NvRoot (CVE-2026-47591 / CVE-2026-47597): NVIDIA driver $ver (branch $branch) — container escape to host root"
+    add_finding "cve_2026_47591_nvroot" "HIGH" \
+      "NvRoot family (CVE-2026-47591 / CVE-2026-47597 / Bad UVM CVE-2026-47595): NVIDIA GPU driver $ver is vulnerable (container escape to host root)" \
+      "The NVIDIA open-kernel-module driver ($ver) predates the NvRoot-family fix for its branch (610.57.04 / 595.91.07 / 580.178.04 / 615.71.09; branches R565/R570/R575/R590 had no fix at disclosure — R575 still unfixed for CVE-2026-47597). These flaws (memory-pinning permission-check / UVM read-only-memory write / open-kmod use-after-free) let a GPU-writable mapping overwrite CPU-read-only pages. GPU nodes are exposed: $nodes." \
+      "Container-to-host-root escape. An unprivileged process with GPU device access overwrites a read-only host page (e.g. a setuid binary or config) and escalates to root on the host — no privileged container, host PID namespace or host networking required. NVIDIA CVSS 7.8 (Stealthium rates NvRoot 9.3; ZDI rates CVE-2026-47597 8.8). EXPLOITED IN THE WILD: the Dec 2026 NHN Cloud breach used NVIDIA GPU driver flaws to escape GPU containers into hypervisors." \
+      "Open the exposed NVIDIA device nodes, create a GPU-writable mapping of a CPU-read-only target, and overwrite its page cache. Stealthium demonstrated root from a regular account; full PoC code withheld, but the class is being exploited in the wild. This check does not attempt it." \
+      "Upgrade the host NVIDIA driver to the fixed build for your branch (610.57.04 / 595.91.07 / 580.178.04 / 615.71.09 or later; R575 must move to a fixed branch — confirm in NVIDIA's 2026-09-30 bulletin; vGPU needs 19.6 / 20.2). Where GPUs are not required, do not expose /dev/nvidia* into the container. NOTE: also check CVE-2026-65152 (newer, higher fix points) below." \
+      "driver=$ver branch=$branch nvroot=vuln (covers CVE-2026-47591/47597/47595); nodes=$nodes"
+  elif [[ "$nvroot" == unknown ]]; then
+    warn "NvRoot (CVE-2026-47591): driver $ver on branch $branch — per-branch fix point not known to this check; confirm against NVIDIA's bulletin."
+    add_finding "cve_2026_47591_nvroot_verify" "MEDIUM" \
+      "NvRoot (CVE-2026-47591): NVIDIA driver $ver — confirm patch status against NVIDIA bulletin" \
+      "NVIDIA driver $ver (branch $branch) is on a branch whose exact NvRoot fix point is not encoded in this check. GPU nodes are exposed: $nodes." \
+      "If this branch's build predates its NvRoot backport, an unprivileged GPU-container process can escape to host root (CVE-2026-47591, NVIDIA CVSS 7.8)." \
+      "See the main NvRoot finding — same page-cache-write primitive." \
+      "Confirm the fixed driver version for branch $branch in NVIDIA's 2026-09-30 security bulletin and upgrade if below it. Known fix points: 610.57.04 / 595.91.07 / 580.178.04." \
+      "driver=$ver branch=$branch nvroot=unknown (confirm per bulletin); nodes=$nodes"
+  fi
+
+  # CVE-2026-65152 finding (Dec 7 2026 bulletin; higher fix points)
+  if [[ "$c65152" == vuln ]]; then
+    crit "CVE-2026-65152: NVIDIA driver $ver (branch $branch) — kernel-mode driver read-only-memory write (container escape)"
+    add_finding "cve_2026_65152_nvidia" "HIGH" \
+      "CVE-2026-65152: NVIDIA GPU driver $ver is vulnerable (kernel-mode incorrect authorization; container escape)" \
+      "The NVIDIA kernel-mode GPU display driver ($ver) predates the CVE-2026-65152 fix for its branch (580.196.11 / 595.112.13 / 620.73.04 — note these are HIGHER than the NvRoot/ForgePtr fixes, so a driver patched for those can still be vulnerable here). An incorrect-authorization flaw (CWE-863) lets a local unprivileged process with GPU device access modify read-only memory shared with the host. GPU nodes are exposed: $nodes." \
+      "Container-to-host escape / local privilege escalation. A local, unprivileged attacker with access to the GPU device interfaces modifies host-shared read-only memory to execute code and escalate on the host. NVIDIA CVSS 8.8. Same driver-escape class as the Dec 2026 NHN Cloud in-the-wild breach." \
+      "Access the GPU device interfaces and exploit the authorization gap to write host-shared read-only memory. Disclosed 2026-12-07; no public exploit code indexed as of 2026-12-08. This check does not attempt it." \
+      "Upgrade the host NVIDIA driver to 580.196.11 / 595.112.13 / 620.73.04 or later (per NVIDIA's 2026-12-07 bulletin). Where GPUs are not required, do not expose /dev/nvidia* into the container." \
+      "driver=$ver branch=$branch cve_2026_65152=vuln (fixed 580.196.11/595.112.13/620.73.04); nodes=$nodes"
+  elif [[ "$c65152" == unknown ]]; then
+    warn "CVE-2026-65152: driver $ver on branch $branch — 65152 fix point not published for this branch; confirm against NVIDIA's 2026-12-07 bulletin."
+    add_finding "cve_2026_65152_nvidia_verify" "MEDIUM" \
+      "CVE-2026-65152: NVIDIA driver $ver — confirm patch status against NVIDIA's 2026-12-07 bulletin" \
+      "NVIDIA driver $ver (branch $branch) is on a branch whose CVE-2026-65152 fix point is not among the published ones (580.196.11 / 595.112.13 / 620.73.04). GPU nodes are exposed: $nodes." \
+      "If this branch's build predates its CVE-2026-65152 fix, an unprivileged GPU-container process can modify host-shared read-only memory and escape to the host (NVIDIA CVSS 8.8); this driver-escape class is being exploited in the wild (NHN Cloud, Dec 2026)." \
+      "See the main CVE-2026-65152 finding." \
+      "Confirm the fixed driver version for branch $branch in NVIDIA's 2026-12-07 security bulletin and upgrade if below it. Published fix points: 580.196.11 / 595.112.13 / 620.73.04." \
+      "driver=$ver branch=$branch cve_2026_65152=unknown (confirm per bulletin); nodes=$nodes"
+  fi
+
+  if [[ "$forgeptr" == fixed && "$nvroot" == fixed && "$c65152" == fixed ]]; then
+    ok "NVIDIA driver $ver is at/above the ForgePtr (615.71.09), NvRoot-family, and CVE-2026-65152 (580.196.11/595.112.13/620.73.04) fixes — not vulnerable to the tracked NVIDIA driver-escape CVEs."
+  elif [[ "$forgeptr" == fixed && "$nvroot" == fixed ]]; then
+    info "NVIDIA driver $ver clears ForgePtr/NvRoot but CVE-2026-65152 status is '$c65152' (higher fix points: 580.196.11/595.112.13/620.73.04) — see above."
+  fi
+  return 0
+}
+
+check_nvidia_gpu_driver
+
+
+# ---------------------------------------------------------------------------
+# Check 71 — Userspace crypto (AF_ALG) reachability (mitigation posture)
+# ---------------------------------------------------------------------------
+# DEFENSIVE / READ-ONLY. AF_ALG (socket family 38) is the heap-grooming oracle
+# the public CVE-2026-99567 (assoc_array keyring LPE) exploit relies on, and
+# the direct attack surface for the AF_ALG CVE family (Copy Fail CVE-2026-31431,
+# CVE-2025-39964). The researcher's named interim mitigation for CVE-2026-99567
+# is to block unprivileged AF_ALG access. This check reports whether that
+# mitigation is in place. It performs a capability probe ONLY: it opens an
+# AF_ALG socket and immediately closes it — no bind() to any algorithm, no
+# transform load, no crypto operation, no data, no exploitation of any kind.
+check_afalg_mitigation() {
+  hdr "71. Userspace crypto (AF_ALG) reachability — keyring-LPE heap-oracle mitigation"
+  local status="unknown" detail=""
+  if command -v python3 >/dev/null 2>&1; then
+    detail=$(python3 - <<'PY' 2>/dev/null
+import socket, sys, errno
+AF_ALG = 38  # SOCK_SEQPACKET=5
+try:
+    s = socket.socket(AF_ALG, socket.SOCK_SEQPACKET, 0)
+    s.close()            # capability probe only — never bind()/setsockopt()/crypto
+    print("reachable:opened")
+except OSError as e:
+    n = e.errno
+    # EAFNOSUPPORT(97): family absent/blocked; ENOSYS(38)/EPERM(1): seccomp/cap deny
+    if n in (errno.EAFNOSUPPORT, errno.ENOSYS):
+        print("blocked:errno%d" % n)
+    elif n in (errno.EPERM, errno.EACCES):
+        print("blocked:errno%d" % n)   # denied to this (unprivileged) context = mitigated here
+    else:
+        print("reachable:errno%d" % (n or 0))
+except Exception as e:
+    print("unknown:%s" % type(e).__name__)
+PY
+)
+    case "$detail" in
+      reachable:*) status="reachable" ;;
+      blocked:*)   status="blocked" ;;
+      *)           status="unknown" ;;
+    esac
+  else
+    # Fallback without python3: infer from algif module availability (best-effort).
+    if lsmod 2>/dev/null | grep -qE '^algif_' || ls /sys/module/algif_* >/dev/null 2>&1; then
+      status="reachable"; detail="algif modules loaded (python3 unavailable — inferred)"
+    else
+      status="unknown"; detail="python3 unavailable and no algif_* modules visible — indeterminate"
+    fi
+  fi
+
+  set_state AFALG_REACHABLE "$status"
+  case "$status" in
+    blocked)
+      ok "AF_ALG userspace crypto is BLOCKED here ($detail) — the CVE-2026-99567 heap-oracle / AF_ALG CVE-family mitigation is in place." ;;
+    reachable)
+      warn "AF_ALG userspace crypto is REACHABLE ($detail) — heap-oracle mitigation for the keyring/AF_ALG CVE family is NOT in place."
+      add_finding "mitigation_afalg_reachable" "LOW" \
+        "Mitigation absent: AF_ALG userspace crypto is reachable (keyring-LPE heap oracle present)" \
+        "An unprivileged process in this context can open AF_ALG (family 38) sockets. AF_ALG is the heap-grooming oracle the public CVE-2026-99567 (assoc_array keyring LPE) exploit relies on, and the attack surface for the AF_ALG CVE family (Copy Fail CVE-2026-31431, AF_ALG concurrent-write race CVE-2025-39964). This is a defence-in-depth hardening observation, not an exploitable finding on its own." \
+        "On an unpatched kernel a reachable AF_ALG makes those LPE / container-escape chains materially easier and more reliable. Blocking it removes a key primitive even before patches land." \
+        "Determined by opening and immediately closing an AF_ALG socket — a capability probe only; no algorithm bind, crypto operation, or exploitation performed." \
+        "If userspace crypto (AF_ALG) is not needed by your workloads, block it: deny socket(AF_ALG) in the container's seccomp profile (the Docker/Kubernetes default seccomp profile does NOT block it), and/or blacklist the algif_* modules (algif_skcipher / algif_hash / algif_aead) on the node. This removes the CVE-2026-99567 heap oracle and the AF_ALG CVE-family surface. Pair with patching the kernel." \
+        "AF_ALG probe: $detail"
+      ;;
+    *)
+      info "AF_ALG reachability could not be determined ($detail) — verify whether socket(AF_ALG) is blocked by seccomp or the algif_* modules are blacklisted." ;;
+  esac
+  return 0
+}
+
+check_afalg_mitigation
 
 run_cve_checks "$CVE_CONF"
 
