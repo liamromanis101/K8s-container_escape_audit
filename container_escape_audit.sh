@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# container_escape_audit.sh  —  v4.8.8
+# container_escape_audit.sh  —  v4.8.9
 # Copyright (c) 2026 Liam Romanis
 #
 # Licence: Creative Commons Attribution-NonCommercial 4.0 International
@@ -70,7 +70,7 @@ QUIET=false
 NO_REPORT=false
 DUMP_STATE=false
 CHECK_UPDATES=false
-SCRIPT_VERSION="4.8.8"
+SCRIPT_VERSION="4.8.9"
 REPORT_NAME_BASE="container_escape_report"   # default base name; overridable via --report-name
 REPORT_FILE=""                                 # left empty until after arg parsing unless --report is given explicitly
 REPORT_FILE_EXPLICIT=false                     # true only if --report set the filename verbatim
@@ -4966,9 +4966,16 @@ _emit_cve_finding() {
   local rec_text="${CVE_FIELD[rec]:-No remediation guidance available.}"
   local mit_raw="${CVE_FIELD[mitigation]:-}"
   local mit_text
-  case "${mit_raw,,}" in
+  # 'mitigation' is a prose field (inline '#' kept verbatim), so a value such
+  # as "none  # no runtime toggle exists" must still be recognised as "none";
+  # the explanatory comment is carried into the text instead of being lost.
+  local mit_key="${mit_raw%%[[:space:]]#*}" mit_cmt=""
+  mit_key="${mit_key%"${mit_key##*[![:space:]]}"}"
+  [[ "$mit_raw" == *[[:space:]]#* ]] && mit_cmt=" (${mit_raw#*#})"
+  mit_cmt="${mit_cmt/( /(}"
+  case "${mit_key,,}" in
     ""|"none"|"n/a"|"no"|"-")
-      mit_text="Interim mitigation: none available — patching/upgrading is the only remediation." ;;
+      mit_text="Interim mitigation: none available — patching/upgrading is the only remediation.${mit_cmt}" ;;
     *)
       mit_text="Interim mitigation (compensating control until patched): ${mit_raw}" ;;
   esac
@@ -5090,30 +5097,57 @@ _run_single_cve_check() {
       "CVE requires ${_entry_arch} (normalised ${_entry_norm}); host ${_mach} (normalised ${_arch_norm}) matches — proceeding"
   fi
 
+  # --- Sandbox gate (gVisor) -------------------------------------------------
+  # Inside gVisor (check 72), uname -r is a fixed synthetic value and the app's
+  # syscalls are served by the Sentry, not the host kernel. Host-kernel
+  # version/module/socket verdicts would be wrong in BOTH directions, so they
+  # are reported as not assessable from here (never as passed).
+  if [[ "$(get_state SANDBOX_RUNTIME)" == gvisor ]]; then
+    case "$check_type" in
+      kernel_version|module_loaded|socket_family|kernel_symbol|compound)
+        _ev SKIP "Sandbox gate" "running under gVisor: uname -r (${kver}) is synthetic and syscalls are handled by the gVisor Sentry — host-kernel tests are not meaningful from inside the sandbox"
+        ok "${cve} (${name}): not assessable inside gVisor — audit the node (or a runc pod on it) for host-kernel exposure"
+        _ev_print_stdout
+        add_finding "cve_${_cve_id_slug}" "INFO" \
+          "${name} (${cve}) — not assessable inside gVisor sandbox" \
+          "CVE: ${cve}. This container runs under gVisor (see check 72). The kernel version visible here is gVisor's synthetic value, so the host kernel's patch status cannot be read from inside the sandbox." \
+          "gVisor's Sentry stands between this workload and the host kernel, which substantially reduces direct reachability of host-kernel bugs — but other (runc) pods on the same node are fully exposed if the node kernel is unpatched." "N/A" \
+          "Run this audit on the node or in a runc pod on the same node to get a real kernel verdict for ${cve}. ${CVE_FIELD[rec]:-}" \
+          "$(_ev_pack)"
+        return ;;
+    esac
+  fi
+
   case "$check_type" in
 
     # -----------------------------------------------------------------------
     kernel_version)
       KVER_VERDICT=""
+      # Tested interim mitigation published by a script check (e.g. check 76
+      # publishes MITIGATION_CVE-2026-143466 when AF_INET6 is unavailable). A
+      # mitigated CVE is downgraded to LOW and labelled — never silently passed.
+      local _kmit=""
+      has_state "MITIGATION_${cve}" && _kmit="$(get_state "MITIGATION_${cve}")"
+      [[ -n "$_kmit" ]] && _ev PASS "Mitigation (tested)" "$_kmit"
       if _kernel_in_affected_range; then
         # Affected-or-inconclusive. Distinguish confirmed-vulnerable from
         # defer/unknown so we don't overstate confidence either way.
         case "$KVER_VERDICT" in
           defer)
-            warn "${cve} (${name}): running on a vendor-tracked distro — version string cannot confirm patch status; consult the vendor advisory${LIVE_PATCH_SUFFIX}"
+            warn "${cve} (${name}): running on a vendor-tracked distro — version string cannot confirm patch status; consult the vendor advisory${LIVE_PATCH_SUFFIX}${_kmit:+ | MITIGATED: ${_kmit}}"
             _ev_print_stdout
-            add_finding "cve_${_cve_id_slug}" "MEDIUM" \
-              "${name} (${cve}) — patch status must be confirmed via vendor advisory" \
+            add_finding "cve_${_cve_id_slug}" "$([[ -n "$_kmit" ]] && echo LOW || echo MEDIUM)" \
+              "${name} (${cve}) — patch status must be confirmed via vendor advisory${_kmit:+ (interim mitigation in place)}" \
               "CVE: ${cve}. The running distribution backports fixes, so the kernel version string alone cannot determine whether this CVE is patched. Distro=${RUN_DISTRO_ID}/${RUN_DISTRO_REL}, kernel=${RUN_KVER_RAW}." \
               "Undetermined from version alone — do not assume patched. Verify against the vendor security advisory for this CVE." "N/A" \
               "Check your distribution's advisory for ${cve} and confirm the installed kernel package meets or exceeds the fixed build." \
               "$(_ev_pack)"
             ;;
           unknown)
-            warn "${cve} (${name}): no fixed-version data matched this system — patch status UNKNOWN (not assumed safe)${LIVE_PATCH_SUFFIX}"
+            warn "${cve} (${name}): no fixed-version data matched this system — patch status UNKNOWN (not assumed safe)${LIVE_PATCH_SUFFIX}${_kmit:+ | MITIGATED: ${_kmit}}"
             _ev_print_stdout
-            add_finding "cve_${_cve_id_slug}" "MEDIUM" \
-              "${name} (${cve}) — patch status unknown for this system" \
+            add_finding "cve_${_cve_id_slug}" "$([[ -n "$_kmit" ]] && echo LOW || echo MEDIUM)" \
+              "${name} (${cve}) — patch status unknown for this system${_kmit:+ (interim mitigation in place)}" \
               "CVE: ${cve}. No fixed-version data in the database matched distro=${RUN_DISTRO_ID}/${RUN_DISTRO_REL} flavour=${RUN_KFLAVOUR} (kernel ${RUN_KVER_RAW}), so patch status cannot be asserted." \
               "Undetermined — treated as potentially affected rather than silently passed. Verify against the vendor tracker." "N/A" \
               "Confirm exposure to ${cve} using your distribution's security tracker and the installed kernel package version." \
@@ -5126,9 +5160,15 @@ _run_single_cve_check() {
               VERIFY|verify) _fx_tag=" [fixed version UNCONFIRMED — flagged conservatively]" ;;
               none)          [[ -z "${CVE_FIELD[distro_status]:-}${CVE_FIELD[upstream_fixed]:-}" ]] && _fx_tag=" [no fixed version recorded]" ;;
             esac
-            warn "${cve} (${name}): kernel ${kver} appears in the affected version range${_fx_tag}${LIVE_PATCH_SUFFIX}"
-            _ev_print_stdout
-            _emit_cve_finding "kernel ${kver} in affected range (verdict: ${KVER_VERDICT:-affected}; introduced: ${CVE_FIELD[introduced]:-unknown})"
+            if [[ -n "$_kmit" ]]; then
+              ok "${cve} (${name}): kernel ${kver} in the affected range but MITIGATED here: ${_kmit}${LIVE_PATCH_SUFFIX}"
+              _ev_print_stdout
+              _emit_cve_finding "kernel ${kver} in affected range (verdict: ${KVER_VERDICT:-affected}) BUT interim mitigation verified: ${_kmit}. Still patch the kernel — the mitigation is configuration that can be undone" "LOW"
+            else
+              warn "${cve} (${name}): kernel ${kver} appears in the affected version range${_fx_tag}${LIVE_PATCH_SUFFIX}"
+              _ev_print_stdout
+              _emit_cve_finding "kernel ${kver} in affected range (verdict: ${KVER_VERDICT:-affected}; introduced: ${CVE_FIELD[introduced]:-unknown})"
+            fi
             ;;
         esac
       else
@@ -5410,6 +5450,12 @@ _run_single_cve_check() {
       # script check (named in the entry's rec/notes). Here we emit a finding at
       # the configured severity so the CVE id appears in the report for
       # inventory/compliance, with detection guidance carried in rec.
+      # A dedicated script check that already assessed this CVE (version AND
+      # mitigating factors) owns the finding; don't add a static duplicate.
+      if has_state "CVE_OWNER_${cve}"; then
+        ok "${cve} (${name}): assessed by $(get_state "CVE_OWNER_${cve}") — see that check's finding (version + mitigating factors)"
+        return
+      fi
       local msev="${CVE_FIELD[severity]:-MEDIUM}"
       local comp="${CVE_FIELD[component]:-}"
       local comp_fixed="${CVE_FIELD[component_fixed]:-}"
@@ -6570,6 +6616,580 @@ PY
 }
 
 check_afalg_mitigation
+
+# ===========================================================================
+# v4.8.9 — checks 72-76 (2026-12-12 sweep)
+# ---------------------------------------------------------------------------
+# Every check below is READ-ONLY. Kubernetes API calls are GETs or
+# SelfSubjectAccessReviews ("am I allowed to…?", which perform no action).
+# Each check tests the vulnerable condition AND every mitigating factor that
+# can be observed from inside the container, and it owns the finding for its
+# CVE(s): it publishes CVE_OWNER_<cve> so the config-driven engine does not
+# emit a second, static advisory for the same CVE.
+# ===========================================================================
+
+# has_state KEY — true if KEY was published (get_state cannot distinguish an
+# unset key from one set to its default).
+has_state() { [[ -n "${SYS_STATE[$1]+x}" ]]; }
+
+# Generic version comparator for dotted versions (sort -V).
+_cea_ver_lt() { [[ "$1" == "$2" ]] && return 1; [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$1" ]]; }
+
+# ---------------------------------------------------------------------------
+# Shared Kubernetes API helpers (read-only)
+# ---------------------------------------------------------------------------
+K8S_API_READY=""
+K8S_API="" K8S_TOKEN="" K8S_CA="" K8S_NS="" K8S_SA_DIR=""
+
+# _k8s_api_init — 0 if a service-account token, curl and a reachable API exist.
+_k8s_api_init() {
+  if [[ -n "$K8S_API_READY" ]]; then [[ "$K8S_API_READY" == yes ]]; return; fi
+  K8S_API_READY=no
+  K8S_SA_DIR="${CEA_SA_DIR:-/var/run/secrets/kubernetes.io/serviceaccount}"
+  [[ -r "$K8S_SA_DIR/token" ]] || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  K8S_TOKEN="$(cat "$K8S_SA_DIR/token" 2>/dev/null)"
+  [[ -n "$K8S_TOKEN" ]] || return 1
+  K8S_CA="$K8S_SA_DIR/ca.crt"
+  K8S_API="${CEA_K8S_API:-https://${KUBERNETES_SERVICE_HOST:-kubernetes.default.svc}:${KUBERNETES_SERVICE_PORT:-443}}"
+  K8S_NS="$(cat "$K8S_SA_DIR/namespace" 2>/dev/null || echo default)"
+  local code; code="$(_k8s_get /version | tail -n1)"
+  [[ "$code" =~ ^[2-4][0-9][0-9]$ ]] || return 1
+  K8S_API_READY=yes
+}
+
+# _k8s_get PATH — prints the response body, then the HTTP status on the last line.
+_k8s_get() {
+  curl -s --max-time 4 --cacert "$K8S_CA" -H "Authorization: Bearer $K8S_TOKEN" \
+    -w '\n%{http_code}' "${K8S_API}$1" 2>/dev/null || printf '\n000'
+}
+
+# _k8s_body / _k8s_code — split the _k8s_get output.
+_k8s_body() { printf '%s' "${1%$'\n'*}"; }
+_k8s_code() { printf '%s' "${1##*$'\n'}"; }
+
+# _k8s_can VERB RESOURCE [GROUP] [NAMESPACE] [SUBRESOURCE] -> yes | no | unknown
+# NAMESPACE "*" means cluster-wide (all namespaces). Read-only SSAR.
+_k8s_can() {
+  local verb="$1" res="$2" grp="${3:-}" ns="${4-$K8S_NS}" sub="${5:-}" attrs out
+  attrs="\"verb\":\"$verb\",\"resource\":\"$res\""
+  [[ -n "$grp" ]] && attrs+=",\"group\":\"$grp\""
+  [[ -n "$ns" && "$ns" != "*" ]] && attrs+=",\"namespace\":\"$ns\""
+  [[ -n "$sub" ]] && attrs+=",\"subresource\":\"$sub\""
+  out="$(curl -s --max-time 4 --cacert "$K8S_CA" -H "Authorization: Bearer $K8S_TOKEN" \
+    -H 'Content-Type: application/json' -X POST \
+    -d "{\"kind\":\"SelfSubjectAccessReview\",\"apiVersion\":\"authorization.k8s.io/v1\",\"spec\":{\"resourceAttributes\":{${attrs}}}}" \
+    "${K8S_API}/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" 2>/dev/null)"
+  if   grep -qE '"allowed"[[:space:]]*:[[:space:]]*true' <<< "$out"; then echo yes
+  elif grep -qE '"allowed"[[:space:]]*:[[:space:]]*false' <<< "$out"; then echo no
+  else echo unknown; fi
+}
+
+# _json_str KEY JSON — first string value for KEY (flat grep; no jq dependency).
+_json_str() { grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" <<< "$2" | head -1 | sed -E 's/.*:[[:space:]]*"([^"]*)"/\1/'; }
+
+# ---------------------------------------------------------------------------
+# Check 72 — gVisor sandbox detection & escape exposure
+# ---------------------------------------------------------------------------
+# Detects whether this container runs under gVisor (runsc). If it does:
+#  * reports the CVE-2026-96812 / Xint systrap+DirectFS chain exposure — the
+#    runsc release is NOT visible inside the sandbox, so the verdict is
+#    "confirm on the node", never a silent pass;
+#  * publishes SANDBOX_RUNTIME=gvisor so the CVE engine stops issuing host-
+#    kernel verdicts from gVisor's synthetic uname (which would be wrong in
+#    both directions).
+check_gvisor_sandbox() {
+  hdr "72. gVisor sandbox detection & escape exposure (CVE-2026-96812 / Xint systrap+DirectFS chain)"
+  local sigs=() dm=""
+  dm="$(dmesg 2>/dev/null | head -n 3)"
+  [[ "$dm" == *"Starting gVisor"* ]] && sigs+=("dmesg banner: 'Starting gVisor...'")
+  grep -q 'Sun Jan 10 15:06:54 PST 2016' /proc/version 2>/dev/null && \
+    sigs+=("/proc/version is gVisor's fixed synthetic string ($(uname -r 2>/dev/null))")
+  set_state CVE_OWNER_CVE-2026-96812 "check 72"
+
+  if [[ ${#sigs[@]} -eq 0 ]]; then
+    set_state SANDBOX_RUNTIME "none-detected"
+    ok "Not running under gVisor — CVE-2026-96812 and the Xint gVisor chain do not apply to this container"
+    add_finding "cve_2026_96812_gvisor" "INFO" \
+      "gVisor sandbox escape (CVE-2026-96812 / Xint chain) — not applicable (no gVisor sandbox detected)" \
+      "Neither gVisor signal was present (dmesg 'Starting gVisor' banner, gVisor's synthetic /proc/version). This container uses a host-kernel runtime (runc/crun/Kata), so gVisor escape CVEs do not apply here." \
+      "N/A" "N/A" "None for this container. If other workloads use RuntimeClass gvisor/runsc, audit those pods too." \
+      "gVisor signals: none"
+    return 0
+  fi
+
+  set_state SANDBOX_RUNTIME "gvisor"
+  local sig_str; sig_str="$(printf '%s; ' "${sigs[@]}")"; sig_str="${sig_str%; }"
+
+  # Context only: device nodes visible in the sandbox. CVE-2026-96812 is
+  # described as a device-node escape; extra nodes are worth knowing about,
+  # but their presence/absence does NOT prove reachability either way.
+  local std=" null zero full random urandom tty console ptmx pts shm fd stdin stdout stderr core mqueue termination-log net "
+  local extra=() d b
+  for d in /dev/*; do b="${d##*/}"; [[ "$std" == *" $b "* ]] || extra+=("$b"); done
+  local dev_note="no device nodes beyond the standard set"
+  [[ ${#extra[@]} -gt 0 ]] && dev_note="non-standard device nodes visible: ${extra[*]}"
+
+  warn "Running under gVisor (${sig_str}). The runsc release cannot be read from inside the sandbox — confirm it is release-20261130.0 or later (plus the DirectFS follow-up fix)."
+  info "Host-kernel CVE verdicts will be marked 'not assessable here' — inside gVisor, uname is synthetic and app syscalls are served by the Sentry."
+  add_finding "cve_2026_96812_gvisor" "MEDIUM" \
+    "gVisor sandbox detected — confirm runsc ≥ release-20261130.0 (CVE-2026-96812 / Xint systrap+DirectFS escape chain)" \
+    "This container runs under gVisor (${sig_str}). CVE-2026-96812 (CVSS 8.8) lets code in a sandbox reach host root via a device node, and Theori Xint's 2026-12-08 four-bug chain (three systrap flaws + one DirectFS flaw; affects release-20261019.0..release-20261109.0) escapes to host UID 0 with no non-default configuration. The runsc release is not exposed inside the sandbox, so patch status cannot be determined from here. Context: ${dev_note}." \
+    "If runsc predates release-20261130.0, code running in this sandbox can escape to root on the node, defeating the reason gVisor was chosen. The first DirectFS fix was bypassed on release day, so even 20261130.0 may need the follow-up." \
+    "Precondition is running attacker-controlled code/image inside the sandbox — which an attacker with a foothold in this container already has. No public exploit listed for CVE-2026-96812; the chain has a public technical write-up." \
+    "1) On the node: 'runsc --version' (and the containerd-shim-runsc-v1 version) must be release-20261130.0 or later; take the follow-up release that completes the DirectFS fix. 2) Mitigating factors to confirm on the node (not observable from inside): DirectFS disabled (--directfs=false) removes the DirectFS link of the chain; the systrap links need the patched release. 3) Restrict which images can run under the gVisor RuntimeClass. 4) Note: host-kernel CVE results in this report are marked not-assessable because uname inside gVisor is synthetic — audit the node or a runc pod on the same node for kernel exposure." \
+    "gVisor signals: ${sig_str} | ${dev_note}"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 73 — Calico FlexVolume host-root mount escape (CVE-2026-129109)
+# ---------------------------------------------------------------------------
+# Tests, from inside the pod:
+#   presence  : Calico's fixed 169.254.1.1 pod default gateway; calico-node
+#               DaemonSet / Tigera Installation via the API (if readable)
+#   version   : calico-node image tag + edition (OSS vs Enterprise)
+#   mitigations (each tested and reported):
+#     - FlexVolume driver not installed (no flexvol-driver init container,
+#       or Installation spec.flexVolumePath: None)
+#     - this identity cannot create pods/workloads (SSAR)
+#     - this namespace enforces PSA 'restricted' ('baseline' does NOT block it)
+#     - cluster-wide pod-create (which would bypass a per-namespace PSA) absent
+_calico_ver_vuln() {  # EDITION VERSION -> vulnerable | fixed | unknown
+  local ed="$1" v="${2#v}" mm
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || { echo unknown; return; }
+  v="${BASH_REMATCH[0]}"; mm="${v%.*}"
+  case "$ed" in
+    oss)
+      if   [[ "$mm" == "3.33" ]]; then [[ "$v" == "3.33.0" ]] && echo vulnerable || echo fixed
+      elif [[ "$mm" == "3.32" ]]; then _cea_ver_lt "$v" "3.32.4" && echo vulnerable || echo fixed
+      elif _cea_ver_lt "$mm" "3.32"; then echo vulnerable
+      else echo fixed; fi ;;
+    enterprise)
+      if   [[ "$mm" == "3.23" ]]; then _cea_ver_lt "$v" "3.23.4" && echo vulnerable || echo fixed
+      elif [[ "$mm" == "3.22" ]]; then _cea_ver_lt "$v" "3.22.9" && echo vulnerable || echo fixed
+      elif _cea_ver_lt "$mm" "3.22"; then echo vulnerable
+      else echo fixed; fi ;;
+    *)
+      local a b; a="$(_calico_ver_vuln oss "$v")"; b="$(_calico_ver_vuln enterprise "$v")"
+      [[ "$a" == "$b" ]] && echo "$a" || echo unknown ;;
+  esac
+}
+
+check_calico_flexvolume() {
+  hdr "73. Calico FlexVolume host-root mount escape (CVE-2026-129109)"
+  set_state CVE_OWNER_CVE-2026-129109 "check 73"
+  local ev=() present=no ver="" edition="unknown" driver="unknown" can_pods="unknown" can_cluster="unknown" psa="unknown"
+
+  # --- presence: Calico pods route via the link-local gateway 169.254.1.1 ----
+  if awk 'NR>1 && $2=="00000000" && $3=="0101FEA9"{f=1} END{exit !f}' /proc/net/route 2>/dev/null; then
+    present=yes; ev+=("default gateway 169.254.1.1 (Calico pod routing signature)")
+  fi
+  local p
+  for p in /usr/libexec/kubernetes/kubelet-plugins/volume/exec/nodeagent~uds \
+           /var/lib/kubelet/volumeplugins/nodeagent~uds \
+           /var/lib/kubelet/volume-plugins/nodeagent~uds; do
+    [[ -e "$p" ]] && { present=yes; driver="installed"; ev+=("FlexVolume driver path visible in this container: $p"); }
+  done
+
+  # --- API: DaemonSet image/version, flexvol init container, Installation ----
+  if _k8s_api_init; then
+    local nsx r body code
+    for nsx in calico-system kube-system; do
+      r="$(_k8s_get "/apis/apps/v1/namespaces/${nsx}/daemonsets/calico-node")"
+      code="$(_k8s_code "$r")"; body="$(_k8s_body "$r")"
+      if [[ "$code" == 200 ]]; then
+        present=yes
+        local img; img="$(grep -oE '"image"[[:space:]]*:[[:space:]]*"[^"]*(calico|cnx)[^"]*node[^"]*"' <<< "$body" | head -1 | sed -E 's/.*"([^"]*)"$/\1/')"
+        [[ -n "$img" ]] && { ver="${img##*:}"; ev+=("calico-node DaemonSet ${nsx}: image ${img}"); }
+        [[ "$img" == *cnx-node* || "$img" == *tigera/* ]] && edition="enterprise"
+        [[ "$img" == *calico/node* ]] && edition="oss"
+        if grep -q 'flexvol' <<< "$body"; then driver="installed"; ev+=("DaemonSet has a flexvol-driver init container (driver is installed on nodes)")
+        elif [[ "$driver" != installed ]]; then driver="absent"; ev+=("DaemonSet has NO flexvol-driver init container (FlexVolume driver not deployed)"); fi
+        break
+      elif [[ "$code" == 403 ]]; then ev+=("calico-node DaemonSet in ${nsx}: forbidden to this identity")
+      fi
+    done
+    r="$(_k8s_get "/apis/operator.tigera.io/v1/installations/default")"
+    if [[ "$(_k8s_code "$r")" == 200 ]]; then
+      body="$(_k8s_body "$r")"; present=yes
+      local variant fvp
+      variant="$(_json_str variant "$body")"; fvp="$(_json_str flexVolumePath "$body")"
+      [[ "$variant" == "TigeraSecureEnterprise" ]] && edition="enterprise"
+      [[ "$variant" == "Calico" ]] && edition="oss"
+      ev+=("Tigera Installation: variant=${variant:-unset} flexVolumePath=${fvp:-default}")
+      [[ "${fvp,,}" == "none" ]] && { driver="disabled"; ev+=("Installation spec.flexVolumePath=None — FlexVolume driver DISABLED"); }
+      [[ -z "$ver" ]] && ver="$(_json_str calicoVersion "$body")"
+    fi
+    # --- attacker preconditions for THIS identity ---------------------------
+    local wl any=no unk=no
+    for wl in "pods|" "deployments|apps" "jobs|batch" "cronjobs|batch" "statefulsets|apps" "daemonsets|apps" "replicasets|apps"; do
+      case "$(_k8s_can create "${wl%%|*}" "${wl#*|}")" in
+        yes) any=yes; ev+=("SSAR: can create ${wl%%|*} in namespace ${K8S_NS}") ;;
+        unknown) unk=yes ;;
+      esac
+    done
+    if [[ "$any" == yes ]]; then can_pods=yes; elif [[ "$unk" == no ]]; then can_pods=no; fi
+    can_cluster="$(_k8s_can create pods "" "*")"
+    [[ "$can_cluster" == yes ]] && ev+=("SSAR: can create pods cluster-wide (any namespace) — a per-namespace PSA cannot contain this")
+    # --- PSA level of this namespace -----------------------------------------
+    r="$(_k8s_get "/api/v1/namespaces/${K8S_NS}")"
+    if [[ "$(_k8s_code "$r")" == 200 ]]; then
+      body="$(_k8s_body "$r")"
+      psa="$(_json_str 'pod-security.kubernetes.io/enforce' "$body")"; psa="${psa:-none}"
+      ev+=("namespace ${K8S_NS}: pod-security.kubernetes.io/enforce=${psa}")
+    else
+      ev+=("namespace ${K8S_NS} labels not readable (PSA level unknown)")
+    fi
+  else
+    ev+=("Kubernetes API not reachable with a service-account token — version, driver and RBAC tests skipped")
+  fi
+
+  local evs; evs="$(printf '%s | ' "${ev[@]}")"; evs="${evs% | }"
+  if [[ "$present" == no ]]; then
+    ok "Calico not detected (no 169.254.1.1 pod gateway, no calico-node/Tigera objects readable) — CVE-2026-129109 not applicable here"
+    add_finding "cve_2026_129109_calico" "INFO" \
+      "Calico FlexVolume escape (CVE-2026-129109) — Calico not detected" \
+      "No Calico signal was found from this pod. ${evs:-}" "N/A" "N/A" \
+      "If the cluster does use Calico, check the calico-node image version on the cluster (fixed: OSS 3.32.4/3.33.1, Enterprise 3.22.9/3.23.4, Cloud 24.1.2)." "$evs"
+    return 0
+  fi
+
+  local vv="unknown"; [[ -n "$ver" ]] && vv="$(_calico_ver_vuln "$edition" "$ver")"
+  ev+=("version verdict: ${vv} (edition=${edition}, version=${ver:-unreadable})")
+  evs="$(printf '%s | ' "${ev[@]}")"; evs="${evs% | }"
+
+  local sev title mitig=()
+  [[ "$driver" == absent || "$driver" == disabled ]] && mitig+=("FlexVolume driver ${driver}")
+  [[ "$psa" == restricted && "$can_cluster" != yes ]] && mitig+=("namespace ${K8S_NS} enforces PSA restricted")
+  [[ "$can_pods" == no && "$can_cluster" != yes ]] && mitig+=("this identity cannot create pods/workloads")
+
+  if [[ "$vv" == fixed ]]; then
+    ok "Calico ${ver} (${edition}) includes the CVE-2026-129109 fix"
+    add_finding "cve_2026_129109_calico" "INFO" "Calico ${ver} — patched for CVE-2026-129109" \
+      "calico-node ${ver} (${edition}) is at or above the fixed release." "N/A" "N/A" "None." "$evs"
+    return 0
+  fi
+
+  if [[ "$driver" == absent || "$driver" == disabled ]]; then
+    sev="LOW"; title="Calico ${ver:-version unknown} — CVE-2026-129109 MITIGATED: FlexVolume driver ${driver}"
+  elif [[ "$vv" == vulnerable && "$can_pods" == yes && ( "$psa" != restricted || "$can_cluster" == yes ) ]]; then
+    sev="CRITICAL"; title="Calico ${ver} vulnerable to CVE-2026-129109 AND this pod's identity can create pods in a non-restricted namespace — node root"
+  elif [[ "$vv" == vulnerable && "$can_pods" == yes && "$psa" == restricted ]]; then
+    sev="LOW"; title="Calico ${ver} vulnerable to CVE-2026-129109 — mitigated for this identity (namespace ${K8S_NS} enforces PSA restricted)"
+  elif [[ "$vv" == vulnerable ]]; then
+    sev="HIGH"; title="Calico ${ver} vulnerable to CVE-2026-129109 (node root for any user who can create pods in a non-restricted namespace)"
+  elif [[ "$can_pods" == yes && "$psa" != restricted ]]; then
+    sev="HIGH"; title="Calico detected (version unreadable) and this identity can create pods in a non-restricted namespace — verify CVE-2026-129109 patch"
+  else
+    sev="MEDIUM"; title="Calico detected — version unreadable from here; verify CVE-2026-129109 patch status"
+  fi
+  local mit_str="none observed"; [[ ${#mitig[@]} -gt 0 ]] && mit_str="$(IFS=';'; echo "${mitig[*]}")"
+  case "$sev" in CRITICAL) crit "$title" ;; HIGH|MEDIUM) warn "$title" ;; *) ok "$title" ;; esac
+  add_finding "cve_2026_129109_calico" "$sev" "$title" \
+    "CVE-2026-129109 (CVSS 9.4): the Calico FlexVolume driver (nodeagent~uds/uds) that default Tigera-operator installs place on every Linux node, executed by kubelet as root, can be made to mount the host root filesystem into a pod. Version verdict: ${vv} (calico-node ${ver:-unreadable}, edition ${edition}). This identity: create-pods-in-namespace=${can_pods}, create-pods-cluster-wide=${can_cluster}; namespace PSA enforce=${psa}; FlexVolume driver=${driver}. Mitigating factors observed: ${mit_str}." \
+    "Root on the node — every pod secret and service-account token on it, kubelet credentials, lateral movement. Needs only pod-create in one namespace not enforcing 'restricted'; 'baseline' PSA and NetworkPolicy do not stop it." \
+    "Low complexity with pod-create rights; no privileged pod, hostPath or capability needed. No public exploit / ITW at disclosure (2026-12-04)." \
+    "1) Upgrade Calico: Open Source 3.32.4 / 3.33.1, Enterprise 3.22.9 / 3.23.4, Cloud 24.1.2. 2) Until then: enforce PSA 'restricted' on every namespace untrusted users can deploy into (baseline is NOT enough), or disable the FlexVolume driver (Installation spec.flexVolumePath: None) if application-layer policy is unused. 3) Remove pod/workload create rights this workload does not need. 4) Hunt: FlexVolNodeAgent entries in node syslog and unexpected host mounts in /proc/mounts. To prove admission blocks it without creating anything: kubectl apply --dry-run=server with a pod that uses a flexVolume (driver nodeagent/uds) in each tenant namespace." \
+    "$evs"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 74 — Kubernetes control plane: CVE-2026-124275 / CVE-2026-126533
+# ---------------------------------------------------------------------------
+# Version of kube-apiserver / controller-manager (via /version), whether THIS
+# identity holds each CVE's preconditions, and whether the upstream
+# ValidatingAdmissionPolicy mitigations are visible and bound.
+_k8s_dec2026_verdict() {  # gitVersion -> vulnerable|fixed|defer|unknown
+  local gv="$1" core sfx mm
+  [[ "$gv" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)(.*)$ ]] || { echo unknown; return; }
+  core="${BASH_REMATCH[1]}"; sfx="${BASH_REMATCH[2]}"; mm="${core%.*}"
+  local v=fixed
+  case "$mm" in
+    1.37) _cea_ver_lt "$core" 1.37.4 && v=vulnerable ;;
+    1.36) _cea_ver_lt "$core" 1.36.8 && v=vulnerable ;;
+    1.35) _cea_ver_lt "$core" 1.35.12 && v=vulnerable ;;
+    *) _cea_ver_lt "$mm" 1.35 && v=vulnerable ;;   # 1.34 and older: no fix
+  esac
+  # Managed providers can hotfix without changing the patch number.
+  if [[ "$v" == vulnerable && ( "$sfx" == *-eks-* || "$sfx" == *-gke.* || "$sfx" == *-aks* ) ]]; then v=defer; fi
+  echo "$v"
+}
+
+check_k8s_controlplane_dec2026() {
+  hdr "74. Kubernetes control plane: CRD JSONPath RCE (CVE-2026-124275) / GC token leak (CVE-2026-126533)"
+  set_state CVE_OWNER_CVE-2026-124275 "check 74"
+  set_state CVE_OWNER_CVE-2026-126533 "check 74"
+  if ! _k8s_api_init; then
+    ok "No reachable Kubernetes API with a service-account token — control-plane CVE checks not applicable from this container"
+    add_finding "k8s_dec2026_controlplane" "INFO" \
+      "Kubernetes control-plane CVEs (CVE-2026-124275 / CVE-2026-126533) — not assessable (no API access)" \
+      "No mounted service-account token, no curl, or the API server is unreachable. From this foothold neither CVE's preconditions can be exercised (both need authenticated API access)." \
+      "N/A from this container." "N/A" \
+      "Check the control-plane version separately (fixed 1.37.4 / 1.36.8 / 1.35.12). Keeping automountServiceAccountToken: false is itself a mitigating factor here." \
+      "API access: none"
+    return 0
+  fi
+  local r body gv vd
+  r="$(_k8s_get /version)"; body="$(_k8s_body "$r")"
+  gv="$(_json_str gitVersion "$body")"
+  vd="$(_k8s_dec2026_verdict "${gv:-}")"
+  local ev=("API server gitVersion=${gv:-unreadable} -> ${vd}")
+
+  # --- preconditions ----------------------------------------------------------
+  local crd_w=no crd_unk=no vb
+  for vb in create update patch; do
+    case "$(_k8s_can "$vb" customresourcedefinitions apiextensions.k8s.io "*")" in
+      yes) crd_w=yes; ev+=("SSAR: can ${vb} customresourcedefinitions") ;;
+      unknown) crd_unk=yes ;;
+    esac
+  done
+  [[ "$crd_w" == no && "$crd_unk" == yes ]] && crd_w=unknown
+  local own_w=no own_unk=no rs
+  for rs in configmaps secrets services pods persistentvolumeclaims serviceaccounts; do
+    case "$(_k8s_can create "$rs" "")" in
+      yes) own_w=yes; ev+=("SSAR: can create ${rs} in ${K8S_NS} (can set ownerReferences)"); break ;;
+      unknown) own_unk=yes ;;
+    esac
+  done
+  [[ "$own_w" == no && "$own_unk" == yes ]] && own_w=unknown
+
+  # --- mitigations: upstream ValidatingAdmissionPolicies + bindings ---------
+  local m124=unknown m126=unknown pol bind pcode bcode
+  r="$(_k8s_get /apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies)"
+  pcode="$(_k8s_code "$r")"; pol="$(_k8s_body "$r")"
+  r="$(_k8s_get /apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings)"
+  bcode="$(_k8s_code "$r")"; bind="$(_k8s_body "$r")"
+  _pol_bound() {  # NAME_REGEX -> bound | unbound | absent | unknown
+    local name; name="$(grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]*($1)[^\"]*\"" <<< "$pol" | head -1 | sed -E 's/.*"([^"]*)"$/\1/')"
+    [[ -z "$name" ]] && { echo absent; return; }
+    [[ "$bcode" != 200 ]] && { echo unknown; return; }
+    grep -qE "\"policyName\"[[:space:]]*:[[:space:]]*\"${name}\"" <<< "$bind" && echo bound || echo unbound
+  }
+  if [[ "$pcode" == 200 ]]; then
+    m124="$(_pol_bound 'crd-printer-column-range|printer-column')"
+    local a b; a="$(_pol_bound 'ownerreference')"; b="$(_pol_bound 'garbage-collector-proxy|gc-proxy')"
+    if [[ "$a" == bound || "$b" == bound ]]; then m126=bound; elif [[ "$a" == unbound || "$b" == unbound ]]; then m126=unbound; else m126=absent; fi
+    ev+=("VAP mitigations: CVE-2026-124275 policy=${m124}; CVE-2026-126533 ownerReference policy=${a}, GC-proxy deny policy=${b}")
+  else
+    ev+=("ValidatingAdmissionPolicies not readable by this identity (HTTP ${pcode}) — mitigation policies could not be verified (Kyverno/Gatekeeper equivalents also not checked)")
+  fi
+  local evs; evs="$(printf '%s | ' "${ev[@]}")"; evs="${evs% | }"
+
+  if [[ "$vd" == fixed ]]; then
+    ok "API server ${gv} includes the fixes for CVE-2026-124275 and CVE-2026-126533"
+    add_finding "k8s_dec2026_controlplane" "INFO" "Kubernetes ${gv} — patched for CVE-2026-124275 / CVE-2026-126533" \
+      "kube-apiserver reports ${gv}, at or above 1.37.4 / 1.36.8 / 1.35.12." "N/A" "N/A" \
+      "Keep the deny-garbage-collector-proxy admission policy as defence in depth; rebuild operators/CLIs against client-go 0.37.4 / 0.36.8 / 0.35.12." "$evs"
+    return 0
+  fi
+
+  # One finding per CVE, each with its own precondition/mitigation logic.
+  _cp_emit() {  # ID CVE CVSS PRECOND MITIG DESC IMPACT
+    local id="$1" cve="$2" cvss="$3" pre="$4" mit="$5" desc="$6" imp="$7" sev title
+    local vtxt="API server ${gv:-version unreadable}"
+    if   [[ "$vd" == unknown ]]; then sev=MEDIUM; title="${cve}: API server version unreadable — verify control-plane patch"
+    elif [[ "$mit" == bound ]]; then sev=LOW; title="${cve}: ${vtxt} unpatched — MITIGATED by a bound admission policy"
+    elif [[ "$pre" == yes && "$vd" == vulnerable ]]; then sev=HIGH; title="${cve}: ${vtxt} vulnerable AND this pod's identity holds the preconditions"
+    elif [[ "$pre" == yes ]]; then sev=MEDIUM; title="${cve}: managed control plane ${gv} — confirm provider hotfix; this identity holds the preconditions"
+    elif [[ "$pre" == unknown ]]; then sev=MEDIUM; title="${cve}: ${vtxt} ${vd} — preconditions for this identity could not be determined"
+    else sev=LOW; title="${cve}: ${vtxt} ${vd} — this identity lacks the preconditions (other identities may not)"; fi
+    [[ "$mit" == unbound ]] && title="${title} [mitigation policy present but NOT bound]"
+    case "$sev" in HIGH|MEDIUM) warn "$title" ;; *) ok "$title" ;; esac
+    add_finding "$id" "$sev" "$title" \
+      "${desc} Version verdict: ${vd} (${gv:-unreadable}; fixed 1.37.4 / 1.36.8 / 1.35.12; 1.34 and older have no fix). Preconditions held by this identity: ${pre}. Upstream admission-policy mitigation: ${mit}." \
+      "$imp" "CVSS ${cvss}. No public exploit or ITW at disclosure (2026-12-08)." \
+      "1) Upgrade the control plane to 1.37.4 / 1.36.8 / 1.35.12 (managed: GKE GCP-2026-094, AKS-2026-0009 hotfix; confirm EKS platform version). 2) Interim: deploy and BIND the upstream ValidatingAdmissionPolicies (disallow-crd-printer-column-range; restrict-ownerreference-names; deny-garbage-collector-proxy — keep the last one after patching). 3) Remove CRD write and unnecessary namespaced create rights from workload service accounts; automountServiceAccountToken: false where the API is not needed. 4) Not observable from a pod but also mitigating for CVE-2026-126533: garbage collector disabled, controller-manager --use-service-account-credentials=false with a client cert, or no controller-manager egress beyond the API server." \
+      "$evs"
+  }
+  _cp_emit "cve_2026_124275_k8s" "CVE-2026-124275" "8.0" "$crd_w" "$m124" \
+    "CVE-2026-124275: a data race in the client-go JSONPath evaluator used by kube-apiserver for CRD additionalPrinterColumns ('range' keyword) can give code execution inside kube-apiserver. Needs CRD create/update rights plus read of that CRD's custom resources." \
+    "Code execution in the API server — full cluster compromise."
+  _cp_emit "cve_2026_126533_k8s" "CVE-2026-126533" "8.8" "$own_w" "$m126" \
+    "CVE-2026-126533: a crafted ownerReference name redirects the garbage collector's lookup to the proxy subresource of a pod/Service/node the attacker controls (this compromised pod qualifies), leaking the collector's service-account token. Needs any namespaced create that can set ownerReferences." \
+    "The GC token can get/list/watch/update/patch/delete */* — cluster takeover, and it can update CRDs, chaining into CVE-2026-124275."
+  unset -f _cp_emit _pol_bound
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 75 — glibc OUTPUT_CHARSET setuid LPE (CVE-2026-136270)
+# ---------------------------------------------------------------------------
+# Userspace (image) CVE. Tests glibc presence/version against upstream and
+# distro fixes, then each mitigating factor: musl (N/A), already root,
+# no_new_privs, setuid-root binaries present, nosuid rootfs, translated
+# message catalogs present (exploitation precondition), and userns remap.
+check_glibc_output_charset() {
+  hdr "75. glibc OUTPUT_CHARSET setuid privilege escalation (CVE-2026-136270)"
+  set_state CVE_OWNER_CVE-2026-136270 "check 75"
+  local libc="" gver="" pkg="" pkgv="" osid="" osver="" oscn="" ev=()
+  gver="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
+  if [[ -z "$gver" ]]; then
+    if (ldd --version 2>&1 || true) | grep -qi musl || ls /lib/ld-musl-* >/dev/null 2>&1; then libc=musl; fi
+  else libc=glibc; fi
+  if [[ -r /etc/os-release ]]; then
+    osid="$(awk -F= '/^ID=/{gsub(/"/,"",$2);print $2;exit}' /etc/os-release)"
+    osver="$(awk -F= '/^VERSION_ID=/{gsub(/"/,"",$2);print $2;exit}' /etc/os-release)"
+    oscn="$(awk -F= '/^VERSION_CODENAME=/{gsub(/"/,"",$2);print $2;exit}' /etc/os-release)"
+  fi
+  if [[ "$libc" == musl ]]; then
+    ok "Image uses musl libc — CVE-2026-136270 (glibc) does not apply"
+    add_finding "cve_2026_136270_glibc" "INFO" "glibc OUTPUT_CHARSET LPE (CVE-2026-136270) — not applicable (musl libc)" \
+      "The image uses musl (e.g. Alpine), which is not affected." "N/A" "N/A" "None (unless glibc is installed separately, e.g. gcompat/glibc packages)." "libc=musl os=${osid}/${osver}"
+    return 0
+  fi
+  if [[ -z "$libc" ]]; then
+    info "No C library version could be determined (static/distroless image?) — CVE-2026-136270 not assessed"
+    add_finding "cve_2026_136270_glibc" "INFO" "glibc OUTPUT_CHARSET LPE (CVE-2026-136270) — libc not identified" \
+      "getconf GNU_LIBC_VERSION and ldd were unavailable and no musl loader was found (possibly a distroless/static image)." "N/A" "N/A" \
+      "If the image ships glibc 2.2-2.44 and any setuid binary, rebuild on a fixed base image." "libc=unidentified os=${osid}/${osver}"
+    return 0
+  fi
+  ev+=("glibc ${gver} (os ${osid:-?}/${osver:-?}${oscn:+/$oscn})")
+
+  # --- version verdict: upstream, then distro package --------------------------
+  local vd="vulnerable" fixed=""
+  if ! _cea_ver_lt "$gver" "2.45"; then vd="fixed"
+  elif command -v dpkg-query >/dev/null 2>&1 && pkgv="$(dpkg-query -W -f='${Version}' libc6 2>/dev/null)" && [[ -n "$pkgv" ]]; then
+    pkg="libc6 ${pkgv}"
+    case "${osid}:${osver}:${oscn}" in
+      ubuntu:26.10:*) fixed="2.44-1ubuntu2.2" ;;
+      ubuntu:26.04:*) fixed="2.43-2ubuntu2.8" ;;
+      ubuntu:24.04:*) fixed="2.39-0ubuntu8.13" ;;
+      ubuntu:22.04:*) fixed="2.35-0ubuntu3.19" ;;
+      debian:*:trixie|debian:13:*)   fixed="2.41-12+deb13u6" ;;
+      debian:*:bookworm|debian:12:*) fixed="2.36-9+deb12u15" ;;
+    esac
+    if [[ -n "$fixed" ]]; then
+      if dpkg --compare-versions "$pkgv" ge "$fixed" 2>/dev/null; then vd="fixed"; else vd="vulnerable"; fi
+      ev+=("package ${pkg} vs fixed ${fixed} -> ${vd}")
+    else
+      vd="defer"; ev+=("package ${pkg}: no fixed build recorded for ${osid} ${osver}${oscn:+/$oscn} (e.g. Ubuntu 20.04/18.04 'needs evaluation', Debian forky pending) -> check vendor tracker")
+    fi
+  elif command -v rpm >/dev/null 2>&1 && pkgv="$(rpm -q --qf '%{VERSION}-%{RELEASE}' glibc 2>/dev/null)" && [[ -n "$pkgv" ]]; then
+    pkg="glibc ${pkgv}"; vd="defer"; ev+=("package ${pkg}: RPM distro — backports possible; confirm with the vendor advisory")
+  else
+    ev+=("no package manager metadata — upstream ${gver} < 2.45 treated as vulnerable")
+  fi
+
+  if [[ "$vd" == fixed ]]; then
+    ok "glibc ${gver}${pkg:+ (${pkg})} includes the CVE-2026-136270 fix"
+    add_finding "cve_2026_136270_glibc" "INFO" "glibc — patched for CVE-2026-136270" \
+      "$(printf '%s; ' "${ev[@]}")" "N/A" "N/A" "Restart long-running processes after glibc updates (they keep the old library mapped)." "$(printf '%s | ' "${ev[@]}")"
+    return 0
+  fi
+
+  # --- mitigating factors ------------------------------------------------------
+  local mit=() reduce=() uid nnp suids rootopts mo
+  uid="$(id -u 2>/dev/null || echo unknown)"
+  nnp="$(awk '/^NoNewPrivs:/{print $2}' /proc/self/status 2>/dev/null)"
+  [[ "$nnp" == 1 ]] && mit+=("no_new_privs is set (setuid bits cannot raise privileges)")
+  suids="$(find / -xdev -perm -4000 -user root -type f 2>/dev/null | head -20 | tr '\n' ' ')"
+  if [[ -z "${suids// }" ]]; then mit+=("no setuid-root binaries on the root filesystem")
+  else ev+=("setuid-root binaries: ${suids% }"); fi
+  rootopts="$(awk '$5=="/"{print $6; exit}' /proc/self/mountinfo 2>/dev/null)"
+  [[ ",${rootopts}," == *",nosuid,"* ]] && mit+=("root filesystem mounted nosuid")
+  mo="$(find /usr/share/locale /usr/share/locale-langpack /usr/lib/locale -name '*.mo' -print -quit 2>/dev/null)"
+  [[ -z "$mo" ]] && reduce+=("no translated message catalogs (.mo) installed — the published technique needs a translated message, so this precondition is absent")
+  [[ "$(get_state USERNS_REMAPPED)" == true ]] && reduce+=("user-namespace remapping active — container root is not host root")
+  ev+=("uid=${uid} NoNewPrivs=${nnp:-?} rootfs-opts=${rootopts:-?} catalogs=${mo:+present}${mo:-absent}")
+
+  local sev title mit_s="none" red_s="none"
+  [[ ${#mit[@]} -gt 0 ]] && mit_s="$(IFS=';'; echo "${mit[*]}")"
+  [[ ${#reduce[@]} -gt 0 ]] && red_s="$(IFS=';'; echo "${reduce[*]}")"
+  if [[ "$uid" == 0 ]]; then
+    sev="INFO"; title="glibc ${gver} unpatched for CVE-2026-136270 — no escalation from this context (already root)"
+  elif [[ ${#mit[@]} -gt 0 ]]; then
+    sev="LOW"; title="glibc ${gver} unpatched for CVE-2026-136270 — MITIGATED here (${mit[0]})"
+  elif [[ -z "$mo" ]]; then
+    sev="MEDIUM"; title="glibc ${gver} unpatched for CVE-2026-136270 with setuid-root binaries — published technique's catalog precondition absent"
+  elif [[ "$vd" == defer ]]; then
+    sev="MEDIUM"; title="glibc ${gver} (${pkg}) — confirm CVE-2026-136270 backport; non-root user + setuid-root binaries present"
+  else
+    sev="HIGH"; title="glibc ${gver}${pkg:+ (${pkg})} vulnerable to CVE-2026-136270 — non-root foothold can escalate to container root via setuid binaries"
+  fi
+  case "$sev" in HIGH|MEDIUM) warn "$title" ;; *) ok "$title" ;; esac
+  add_finding "cve_2026_136270_glibc" "$sev" "$title" \
+    "CVE-2026-136270 (CVSS 7.8): glibc 2.2-2.44 honours OUTPUT_CHARSET for setuid (AT_SECURE) programs; with a non-ASCII-compatible charset and a translated message reaching printf as a format string, a local user escalates through a standard setuid program. Verdict: ${vd}. Blocking mitigations observed: ${mit_s}. Risk-reducing factors: ${red_s}." \
+    "Non-root -> root inside the container, unlocking this report's root-gated escape paths (and host UID 0 if there is no user-namespace remapping)." \
+    "Local; needs a setuid-root program, control of its environment, and installed translations. No public exploit or ITW at disclosure (2026-12-09)." \
+    "1) Rebuild the image on a fixed glibc (Ubuntu 26.10 2.44-1ubuntu2.2 / 26.04 2.43-2ubuntu2.8 / 24.04 2.39-0ubuntu8.13 / 22.04 2.35-0ubuntu3.19; Debian trixie 2.41-12+deb13u6 / bookworm 2.36-9+deb12u15; upstream 2.45) and redeploy. 2) Set securityContext.allowPrivilegeEscalation: false (no_new_privs) — this alone blocks the escalation. 3) Strip setuid bits from images and run as non-root. Note the three other glibc CVEs disclosed alongside (CVE-2026-146837, -146838, -145112) are not fixed by these updates." \
+    "$(printf '%s | ' "${ev[@]}")"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 76 — Use-After-Rebirth mitigation posture (CVE-2026-143204/143466)
+# ---------------------------------------------------------------------------
+# The version verdicts for both CVEs come from the CVE engine. This check
+# tests the only observable mitigation — whether AF_INET6 sockets can be
+# created (CVE-2026-143466 needs IPv6) — and publishes it so the engine
+# downgrades a version-vulnerable CVE-2026-143466 verdict to "mitigated".
+# Probe: create an AF_INET6 TCP socket and close it. If created, a single
+# setsockopt(IPV6_ADDRFORM) on that never-connected socket is attempted:
+# the kernel rejects it with ENOTCONN before any conversion on pre-fix
+# kernels, and the option is removed by the fix — recorded as supporting
+# evidence only. No connection, bind, listen or conversion ever happens.
+check_use_after_rebirth_posture() {
+  hdr "76. Use-After-Rebirth posture (CVE-2026-143204 / CVE-2026-143466) — IPv6 reachability"
+  local res="unknown" detail=""
+  if command -v python3 >/dev/null 2>&1; then
+    detail="$(python3 -I - <<'PY' 2>/dev/null
+import socket, errno
+try:
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+except OSError as e:
+    print("blocked:errno%d" % (e.errno or 0)); raise SystemExit
+try:
+    # Never-connected socket: pre-fix kernels return ENOTCONN before any
+    # conversion; the fix removes the option. AF_INET == 2.
+    s.setsockopt(socket.IPPROTO_IPV6, 1, 2)   # IPV6_ADDRFORM = 1
+    print("reachable:addrform-accepted")
+except OSError as e:
+    print("reachable:addrform-errno%d" % (e.errno or 0))
+finally:
+    s.close()
+PY
+)"
+    case "$detail" in blocked:*) res="blocked" ;; reachable:*) res="reachable" ;; esac
+  fi
+  if [[ "$res" == unknown ]]; then
+    if grep -qw 'ipv6.disable=1' /proc/cmdline 2>/dev/null; then res="blocked"; detail="kernel cmdline ipv6.disable=1 (python3 unavailable)"
+    elif [[ -e /proc/net/if_inet6 ]]; then res="reachable"; detail="/proc/net/if_inet6 present (python3 unavailable — inferred)"
+    else detail="${detail:-python3 unavailable and no IPv6 procfs signal}"; fi
+  fi
+  local addrform_note=""
+  case "$detail" in
+    *addrform-errno107*) addrform_note=" IPV6_ADDRFORM still present (ENOTCONN) — consistent with a pre-fix kernel." ;;
+    *addrform-errno92*) addrform_note=" IPV6_ADDRFORM rejected as unknown — consistent with the upstream fix being present (supporting evidence only)." ;;
+  esac
+  set_state IPV6_SOCKETS "$res"
+  [[ -r /proc/cmdline ]] && grep -qw 'ipv6.disable=1' /proc/cmdline && detail="${detail}; cmdline ipv6.disable=1"
+  case "$res" in
+    blocked)
+      set_state MITIGATION_CVE-2026-143466 "AF_INET6 sockets cannot be created here (${detail}) — CVE-2026-143466 needs IPv6"
+      ok "AF_INET6 is unavailable (${detail}) — CVE-2026-143466 mitigated; CVE-2026-143204 (IPv4 TCP) has no mitigation besides patching" ;;
+    reachable)
+      warn "AF_INET6 sockets can be created (${detail}).${addrform_note} No interim mitigation for CVE-2026-143466 in place; none exists for CVE-2026-143204."
+      add_finding "mitigation_uar_ipv6_reachable" "LOW" \
+        "Mitigation absent: IPv6 sockets reachable (CVE-2026-143466 Use-After-Rebirth precondition)" \
+        "This context can create AF_INET6 sockets, the precondition for CVE-2026-143466. The only published interim control is removing IPv6 (ipv6.disable=1) or denying AF_INET6/IPV6_ADDRFORM via seccomp. CVE-2026-143204 (IPv4 TCP) has no interim mitigation, and neither needs user namespaces.${addrform_note}" \
+        "On an unpatched kernel both bugs give local root and container escape (public PoCs). The kernel-version verdicts are in the CVE section of this report." \
+        "Probe opened and closed an AF_INET6 socket and attempted IPV6_ADDRFORM only on a never-connected socket (rejected before any conversion). No exploitation." \
+        "Patch the node kernel (CVE-2026-143204: 6.1.194/6.6.164/6.12.120/6.18.66/7.3.7; CVE-2026-143466: 6.1.194/6.6.164/6.12.121/6.18.67/7.3.8). If IPv6 is unused, disable it at boot or deny AF_INET6 in the pod seccomp profile. Restricting user namespaces does NOT help." \
+        "IPv6 probe: ${detail}" ;;
+    *)
+      info "IPv6 socket availability could not be determined (${detail}) — CVE-2026-143466 mitigation status unknown" ;;
+  esac
+  return 0
+}
+
+check_gvisor_sandbox
+check_calico_flexvolume
+check_k8s_controlplane_dec2026
+check_glibc_output_charset
+check_use_after_rebirth_posture
 
 run_cve_checks "$CVE_CONF"
 
