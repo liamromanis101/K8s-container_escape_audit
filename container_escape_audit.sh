@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# container_escape_audit.sh  —  v4.8.9
+# container_escape_audit.sh  —  v4.8.10
 # Copyright (c) 2026 Liam Romanis
 #
 # Licence: Creative Commons Attribution-NonCommercial 4.0 International
@@ -70,7 +70,7 @@ QUIET=false
 NO_REPORT=false
 DUMP_STATE=false
 CHECK_UPDATES=false
-SCRIPT_VERSION="4.8.9"
+SCRIPT_VERSION="4.8.10"
 REPORT_NAME_BASE="container_escape_report"   # default base name; overridable via --report-name
 REPORT_FILE=""                                 # left empty until after arg parsing unless --report is given explicitly
 REPORT_FILE_EXPLICIT=false                     # true only if --report set the filename verbatim
@@ -2709,6 +2709,74 @@ sys.exit(1)
 }
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Shared kTLS probe (used by checks 49 and 77) — side-effect free
+# ---------------------------------------------------------------------------
+# Result in KTLS_PROBE: reachable | blocked | absent | skipped | untestable
+#   reachable  setsockopt(TCP_ULP,"tls") reached the tls ULP. On a socket that
+#              is not connected the kernel answers ENOTCONN from tls_init() —
+#              that IS reachability (the ULP exists and was dispatched to).
+#   blocked    EPERM/EACCES: seccomp/LSM denied it (a mitigation).
+#   absent     ENOENT/EOPNOTSUPP: the tls ULP is not registered right now.
+#   skipped    not probed, to avoid side effects (see below).
+# Side-effect rule: if tls is NOT already loaded and this process holds
+# CAP_NET_ADMIN, the kernel may auto-load the tls module on the probe
+# (__tcp_ulp_find_autoload), which would itself create Dirty-Wrap exposure
+# host-wide. In that case the probe is skipped and the result inferred.
+KTLS_PROBE="" KTLS_PROBE_DETAIL="" KTLS_MODSTATE="" KTLS_NETADMIN=""
+_ktls_probe() {
+  [[ -n "$KTLS_PROBE" ]] && return 0
+  # Module state: loaded (in /proc/modules) | builtin (/sys/module/tls without
+  # a /proc/modules entry) | not-loaded | unknown
+  # (CEA_PROC_MODULES / CEA_SYS_MODULE exist only so the test suite can
+  #  simulate module states; they default to the real kernel interfaces.)
+  local pm="${CEA_PROC_MODULES:-/proc/modules}" sm="${CEA_SYS_MODULE:-/sys/module}"
+  if [[ -r "$pm" ]]; then
+    if grep -qw '^tls' "$pm" 2>/dev/null; then KTLS_MODSTATE="loaded"
+    elif [[ -d "$sm/tls" ]]; then KTLS_MODSTATE="builtin"
+    else KTLS_MODSTATE="not-loaded"; fi
+  elif [[ -d "$sm/tls" ]]; then KTLS_MODSTATE="builtin"
+  else KTLS_MODSTATE="unavailable"; fi   # no loadable-module support (no /proc/modules) and not built in
+  # CAP_NET_ADMIN (bit 12) in the effective set
+  local capeff; capeff="$(awk '/^CapEff:/{print $2}' /proc/self/status 2>/dev/null)"
+  KTLS_NETADMIN="unknown"
+  [[ -n "$capeff" ]] && { (( (16#$capeff >> 12) & 1 )) && KTLS_NETADMIN="yes" || KTLS_NETADMIN="no"; }
+
+  if [[ "$KTLS_MODSTATE" == not-loaded && "$KTLS_NETADMIN" != no ]]; then
+    KTLS_PROBE="skipped"; KTLS_PROBE_DETAIL="not probed: tls not loaded and CAP_NET_ADMIN=${KTLS_NETADMIN} (probe could auto-load the module)"
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    KTLS_PROBE="untestable"; KTLS_PROBE_DETAIL="python3 unavailable"; return 0
+  fi
+  local out
+  out="$(python3 -I - <<'PY' 2>/dev/null
+import socket
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0)
+except OSError as e:
+    print("nosock:%d" % (e.errno or 0)); raise SystemExit
+try:
+    s.setsockopt(socket.IPPROTO_TCP, 31, b"tls")   # TCP_ULP; socket never connected
+    print("ok:0")
+except OSError as e:
+    print("err:%d" % (e.errno or 0))
+finally:
+    s.close()
+PY
+)"
+  case "$out" in
+    ok:0|err:107) KTLS_PROBE="reachable" ;;          # ENOTCONN = tls ULP dispatched
+    err:1|err:13) KTLS_PROBE="blocked" ;;            # EPERM / EACCES (seccomp / LSM)
+    err:2|err:95) KTLS_PROBE="absent" ;;             # ENOENT / EOPNOTSUPP
+    *)            KTLS_PROBE="untestable" ;;
+  esac
+  KTLS_PROBE_DETAIL="setsockopt(TCP_ULP,\"tls\") on an unconnected socket -> ${out:-no result}"
+  return 0
+}
+
+
+# ---------------------------------------------------------------------------
 # Check 49 — kTLS / sockmap ULP exposure
 # Gap analysis: KTLS+sockmap "Reverse Order" UAF and tls_sk_proto_close() ULP
 # UAF (oss-security 2026-05/06). Read-only probe: can we attach the "tls" ULP
@@ -2720,51 +2788,25 @@ sys.exit(1)
 check_ktls_ulp_exposure() {
   hdr "49. kTLS / sockmap ULP exposure (TLS ULP use-after-free class)"
 
-  local reach="unknown"
-  if command -v python3 &>/dev/null; then
-    # 0 = TLS ULP attachable (reachable); 1 = not available/blocked; 2 = untestable
-    if python3 -c "
-import socket, sys
-TCP_ULP = 31
-try:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0)
-except Exception:
-    sys.exit(1)
-try:
-    # Attaching the 'tls' ULP loads/engages the kTLS ULP code path.
-    s.setsockopt(socket.IPPROTO_TCP, TCP_ULP, b'tls')
-    s.close()
-    sys.exit(0)            # ULP attached -> reachable
-except OSError as e:
-    import errno as E
-    s.close()
-    # ENOENT(2)/EOPNOTSUPP(95): tls ULP not built/loadable -> not reachable
-    # EPERM(1)/EACCES(13): permission denied but path exists -> reachable surface
-    # ENOSYS(38): setsockopt path blocked
-    if getattr(e, 'errno', None) in (1, 13):
-        sys.exit(0)
-    sys.exit(1)
-except Exception:
-    sys.exit(1)
-" 2>/dev/null; then
-      reach="reachable"
-    else
-      local rc=$?
-      [[ $rc -eq 2 ]] && reach="untestable" || reach="blocked"
-    fi
-  else
-    reach="untestable (no python3)"
-  fi
-
-  # Supplementary signal: is the tls module loaded already?
-  local tls_loaded="no"
-  grep -q '^tls ' /proc/modules 2>/dev/null && tls_loaded="yes"
+  # v4.8.10: shared side-effect-free probe. The previous inline probe counted
+  # ENOTCONN (the answer a LOADED tls ULP gives on an unconnected socket) as
+  # "blocked" — a false negative on exactly the hosts that load tls at boot —
+  # and could auto-load the tls module when run with CAP_NET_ADMIN.
+  _ktls_probe
+  local reach tls_loaded="no"
+  case "$KTLS_PROBE" in
+    reachable) reach="reachable" ;;
+    blocked|absent) reach="blocked" ;;
+    skipped) reach="untestable (${KTLS_PROBE_DETAIL})" ;;
+    *) reach="untestable (${KTLS_PROBE_DETAIL})" ;;
+  esac
+  [[ "$KTLS_MODSTATE" == loaded || "$KTLS_MODSTATE" == builtin ]] && tls_loaded="yes (${KTLS_MODSTATE})"
 
   if [[ "$reach" == "reachable" ]]; then
     warn "kTLS ULP is attachable from this container (tls module loaded=${tls_loaded})"
     add_finding "ktls_ulp_exposure" "MEDIUM" \
       "kTLS / sockmap ULP (\"tls\") is attachable to sockets from this container" \
-      "setsockopt(TCP_ULP, \"tls\") succeeded (or returned a permission error indicating the path exists), so the kernel TLS upper-layer-protocol code is reachable from this context. tls module currently loaded: ${tls_loaded}. The kTLS/sockmap ULP machinery is the precondition for the recently reported use-after-free classes: the KTLS+sockmap 'Reverse Order' UAF/data-corruption issue and the tls_sk_proto_close() ULP UAF (oss-security, 2026-05/06), neither of which had a CVE assigned at the time of the gap analysis." \
+      "setsockopt(TCP_ULP, \"tls\") reached the tls ULP (success, or ENOTCONN on the unconnected probe socket), so the kernel TLS upper-layer-protocol code is reachable from this context. tls module currently loaded: ${tls_loaded}. The kTLS/sockmap ULP machinery is the precondition for the recently reported use-after-free classes: the KTLS+sockmap 'Reverse Order' UAF/data-corruption issue and the tls_sk_proto_close() ULP UAF (oss-security, 2026-05/06), neither of which had a CVE assigned at the time of the gap analysis." \
       "kTLS ULP reachability is the attack surface for these socket-close-ordering use-after-free bugs, which can lead to kernel memory corruption and potential local privilege escalation. This probe confirms reachability only, not the presence of an unpatched bug." \
       "Reachability only — no exploitation attempted and no kernel version assertion made. Track the upstream fixes for the kTLS/sockmap UAF reports and re-assess once CVEs and fixed versions are published." \
       "1) If workloads do not use in-kernel TLS offload, block the ULP attach path: deny setsockopt(TCP_ULP) for 'tls'/'espintcp' via seccomp/LSM, or blacklist the 'tls' module ('install tls /bin/false') where it is not auto-required. 2) Keep the kernel current and watch for the kTLS/sockmap UAF fixes. 3) Restrict unprivileged user-namespace creation (check 44), which is commonly the route to reaching these socket primitives."
@@ -2887,6 +2929,133 @@ check_kvm_arm64_vgic_its() {
     ok "arm64 system without KVM-host or vGIC-ITS indicators detected for CVE-2026-46316"
   fi
 }
+
+# ---------------------------------------------------------------------------
+# tmpcopyup symlink races — runc CVE-2026-151720 / crun CVE-2026-133553
+# (part of check 52; read-only)
+# ---------------------------------------------------------------------------
+# Both bugs need: (1) a container started with a tmpfs mounted 'tmpcopyup',
+# (2) an attacker in ANOTHER container who can write to the directory that
+# holds that mountpoint (e.g. a shared volume), (3) a won race. Docker,
+# containerd (incl. Kubernetes), nerdctl and BuildKit never use tmpcopyup;
+# Podman uses it by default for --tmpfs/--read-only; CRI-O for systemd
+# containers and read_only=true. So the container MANAGER is the main
+# mitigating factor, followed by writable shared volumes and userns remap.
+
+# _container_manager — docker | containerd | cri-o | podman | unknown
+_container_manager() {
+  # (CEA_CGROUP_FILE exists only so the test suite can simulate managers.)
+  local cg; cg="$(cat ${CEA_CGROUP_FILE:-/proc/self/cgroup /proc/1/cgroup} 2>/dev/null)"
+  if   [[ "$cg" == *crio-* || "$cg" == *crio/* ]]; then echo cri-o
+  elif [[ "$cg" == *libpod* || -e /run/.containerenv || "${container:-}" == podman ]]; then echo podman
+  elif [[ "$cg" == *cri-containerd* ]]; then echo containerd
+  elif [[ "$cg" == *docker* || -e /.dockerenv ]]; then echo docker
+  elif [[ "$cg" == *containerd* ]]; then echo containerd
+  else echo unknown; fi
+}
+
+# _writable_volume_mounts — space-separated mount points that look like
+# writable volumes (not the rootfs, pseudo-filesystems, or runtime-injected
+# single files such as /etc/hosts).
+_writable_volume_mounts() {
+  awk '{
+    mp=$5; opts=$6; fs="";
+    for (i=7;i<=NF;i++) if ($i=="-") { fs=$(i+1); break }
+    if (mp=="/" ) next
+    if (fs ~ /^(proc|sysfs|devpts|mqueue|cgroup2?|tmpfs|devtmpfs|securityfs|debugfs|tracefs|bpf|fusectl|pstore|configfs|hugetlbfs|overlay|nsfs|autofs|binfmt_misc|fuse.*)$/) next
+    if (mp ~ /^\/(proc|sys|dev)(\/|$)/) next
+    if (mp ~ /^\/etc\/(hosts|hostname|resolv\.conf)$/ || mp ~ /termination-log$/ || mp ~ /secrets\/kubernetes\.io/) next
+    if (("," opts ",") ~ /,rw,/) printf "%s ", mp
+  }' "${CEA_MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null
+}
+
+_assess_tmpcopyup_cves() {
+  local runc_ver="$1" runc_bin="$2" mgr crun_bin="" crun_ver="" vols rootless roro tmpfs_list p
+  mgr="$(_container_manager)"
+  vols="$(_writable_volume_mounts)"; vols="${vols% }"
+  rootless="$(_runtime_rootless_state)"
+  roro="no"; [[ ",$(awk '$5=="/"{print $6; exit}' "${CEA_MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null)," == *",ro,"* ]] && roro="yes"
+  tmpfs_list="$(awk '{for(i=7;i<=NF;i++) if($i=="-"){ if($(i+1)=="tmpfs" && $5 !~ /^\/(dev|sys|proc)(\/|$)/ && $5 !~ /secrets/) printf "%s ", $5; break}}' "${CEA_MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null)"
+  for p in /usr/bin/crun /usr/local/bin/crun /usr/sbin/crun /host/usr/bin/crun /host/usr/local/bin/crun; do
+    [[ -x "$p" ]] || continue
+    crun_ver="$("$p" --version 2>/dev/null | grep -oiE 'crun version [0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 | awk '{print $3}')"
+    [[ -n "$crun_ver" ]] && { crun_bin="$p"; break; }
+  done
+  set_state CVE_OWNER_CVE-2026-151720 "check 52"
+  set_state CVE_OWNER_CVE-2026-133553 "check 52"
+  set_state CONTAINER_MANAGER "$mgr"
+
+  local ctx="manager=${mgr} | read-only rootfs=${roro} | tmpfs mounts in this container: ${tmpfs_list:-none} | writable volume mounts: ${vols:-none} | runtime userns: ${rootless}"
+  local uses_tcu="unknown"
+  case "$mgr" in docker|containerd) uses_tcu="no" ;; podman|cri-o) uses_tcu="yes" ;; esac
+
+  # verdicts
+  local rv="unknown" cv="unknown" mmp
+  if [[ -n "$runc_ver" ]]; then
+    mmp="${runc_ver%%-*}"
+    case "${mmp%.*}" in
+      0.*|1.0|1.1|1.2|1.3) rv=vulnerable ;;               # unsupported branches: no fix
+      1.4) _ver_lt "$mmp" 1.4.5 && rv=vulnerable || rv=fixed ;;
+      1.5) _ver_lt "$mmp" 1.5.4 && rv=vulnerable || rv=fixed ;;
+      1.6) if [[ "$runc_ver" == 1.6.0* ]]; then rv=vulnerable; else rv=fixed; fi ;;   # 1.6.0-rc.* and 1.6.0
+      *) rv=fixed ;;
+    esac
+  fi
+  if [[ -n "$crun_ver" ]]; then
+    if _ver_lt "$crun_ver" 0.9; then cv=fixed      # predates tmpcopyup support in the affected form
+    elif _ver_lt "$crun_ver" 1.32; then cv=vulnerable; else cv=fixed; fi
+  fi
+
+  # _tcu_emit ID CVE RUNTIME VERSION VERDICT FIXTXT CVSS DESC
+  _tcu_emit() {
+    local id="$1" cve="$2" rt="$3" ver="$4" vd="$5" fixtxt="$6" cvss="$7" desc="$8" sev title
+    if [[ "$vd" == fixed ]]; then
+      ok "${rt} ${ver} includes the ${cve} tmpcopyup fix"
+      add_finding "$id" "INFO" "${rt} ${ver} — patched for ${cve}" "${rt} ${ver} is at or above the fix (${fixtxt})." "N/A" "N/A" "None." "$ctx"
+      return
+    fi
+    if [[ "$uses_tcu" == no ]]; then
+      sev=$([[ "$vd" == vulnerable ]] && echo LOW || echo INFO)
+      title="${cve}: ${rt} ${ver:-version unknown}${ver:+ ($vd)} — not exploitable via ${mgr} (it never uses tmpcopyup)"
+    elif [[ "$uses_tcu" == yes && "$vd" == vulnerable ]]; then
+      sev=$([[ -n "$vols" ]] && echo HIGH || echo MEDIUM)
+      [[ "$rootless" == rootless ]] && sev=$([[ "$sev" == HIGH ]] && echo MEDIUM || echo LOW)
+      title="${cve}: ${rt} ${ver} vulnerable under ${mgr} (a tmpcopyup user)$([[ -n "$vols" ]] && echo ' with writable volume mounts present')"
+    elif [[ "$uses_tcu" == yes ]]; then
+      sev=MEDIUM; title="${cve}: ${mgr} uses tmpcopyup — ${rt} version not visible here; verify it is ${fixtxt}"
+    elif [[ "$vd" == vulnerable ]]; then
+      sev=MEDIUM; title="${cve}: ${rt} ${ver} vulnerable — container manager not identified, tmpcopyup use unknown"
+    else
+      sev=INFO; title="${cve}: ${rt} version and container manager not observable — verify ${fixtxt} if Podman/CRI-O is used"
+    fi
+    case "$sev" in HIGH|MEDIUM) warn "$title" ;; LOW|INFO) ok "$title" ;; esac
+    add_finding "$id" "$sev" "$title" \
+      "${desc} Version verdict: ${vd}${ver:+ (${rt} ${ver}${runc_bin:+ })}. Container manager: ${mgr} (tmpcopyup used: ${uses_tcu}). Writable volume mounts in this container: ${vols:-none}. Runtime user namespace: ${rootless}." \
+      "Worst case: create or overwrite arbitrary host files (code execution on the node), or read host files. Requires an attacker in a container that can write to the directory holding ANOTHER container's tmpcopyup mountpoint (e.g. a shared volume), and a won race; failure at most stops the victim container starting, so it can be retried." \
+      "CVSS ${cvss}. No public exploit or ITW reported at disclosure. Docker, containerd (incl. Kubernetes), nerdctl and BuildKit never use tmpcopyup." \
+      "1) Upgrade ${rt} to ${fixtxt}. 2) Do not put tmpcopyup mountpoints inside volumes shared with other containers (Podman: ':notmpcopyup', e.g. --tmpfs /data/sub:notmpcopyup); for CRI-O avoid read_only=true / systemd containers on shared writable volumes until patched. 3) Do not share writable volumes with untrusted containers or images. 4) User namespaces with host root unmapped (or rootless) limit, but do not fix, the impact." \
+      "$ctx"
+  }
+
+  # runc
+  if [[ -n "$runc_ver" || "$uses_tcu" != no || -z "$crun_ver" ]]; then
+    _tcu_emit "runc_cve_2026_151720" "CVE-2026-151720" "runc" "$runc_ver" "$rv" "1.4.5 / 1.5.4 / 1.6.1 or later (1.3.x and older unsupported — upgrade)" "7.3 (v4)" \
+      "CVE-2026-151720 (GHSA-xvf6-j2xc-68w3): runc copies a tmpcopyup mountpoint's old contents with a path-based tree walk that follows symlinks, so another container that can write to the directory holding that mountpoint can redirect the copy onto the host."
+  else
+    ok "CVE-2026-151720 (runc): runc not visible here and crun ${crun_ver} is the visible runtime — see the crun verdict"
+    add_finding "runc_cve_2026_151720" "INFO" "CVE-2026-151720 (runc tmpcopyup) — runc not visible; crun is the visible runtime" "Only crun was found on the checked paths." "N/A" "N/A" "If runc is also installed on the node, ensure it is 1.4.5 / 1.5.4 / 1.6.1 or later." "$ctx"
+  fi
+  # crun
+  if [[ -n "$crun_ver" || "$uses_tcu" == yes ]]; then
+    _tcu_emit "crun_cve_2026_133553" "CVE-2026-133553" "crun" "$crun_ver" "$cv" "1.32 or later" "7.8" \
+      "CVE-2026-133553 (GHSA-pr58-cg48-f76c): crun reopens a tmpcopyup destination a second time by name, so a container sharing a writable volume with the one being created can race it into copying image files onto the host."
+  else
+    ok "CVE-2026-133553 (crun): crun not visible and ${mgr} does not use tmpcopyup by default — not applicable here"
+    add_finding "crun_cve_2026_133553" "INFO" "CVE-2026-133553 (crun tmpcopyup) — not applicable here" "crun was not found and the container manager (${mgr}) does not use tmpcopyup by default." "N/A" "N/A" "If the node uses Podman/CRI-O with crun, ensure crun is 1.32 or later." "$ctx"
+  fi
+  unset -f _tcu_emit
+}
+
 
 # ---------------------------------------------------------------------------
 # Check 52 — Container runtime versions (best-effort)
@@ -3140,6 +3309,10 @@ check_runtime_versions() {
       info "No container runtime binary reachable from this context and no unmapped-root precondition — runtime version UNKNOWN (not 'safe'). Confirm 'runc --version' on the node."
     fi
   fi
+
+  # tmpcopyup symlink races (runc CVE-2026-151720 / crun CVE-2026-133553):
+  # version + container-manager + shared-volume + userns assessment.
+  _assess_tmpcopyup_cves "$runc_ver" "$runc_bin"
 
   # NB: _rt_version_of/_ver_lt are intentionally NOT unset here — the CVE-database
   # 'manual' check_type dispatch (CVE-2019-5736/CVE-2024-21626) reuses _ver_lt
@@ -6730,14 +6903,14 @@ check_gvisor_sandbox() {
   local dev_note="no device nodes beyond the standard set"
   [[ ${#extra[@]} -gt 0 ]] && dev_note="non-standard device nodes visible: ${extra[*]}"
 
-  warn "Running under gVisor (${sig_str}). The runsc release cannot be read from inside the sandbox — confirm it is release-20261130.0 or later (plus the DirectFS follow-up fix)."
+  warn "Running under gVisor (${sig_str}). The runsc release cannot be read from inside the sandbox — confirm it is release-20261130.0 or later (and watch the unconfirmed DirectFS-bypass report)."
   info "Host-kernel CVE verdicts will be marked 'not assessable here' — inside gVisor, uname is synthetic and app syscalls are served by the Sentry."
   add_finding "cve_2026_96812_gvisor" "MEDIUM" \
     "gVisor sandbox detected — confirm runsc ≥ release-20261130.0 (CVE-2026-96812 / Xint systrap+DirectFS escape chain)" \
     "This container runs under gVisor (${sig_str}). CVE-2026-96812 (CVSS 8.8) lets code in a sandbox reach host root via a device node, and Theori Xint's 2026-12-08 four-bug chain (three systrap flaws + one DirectFS flaw; affects release-20261019.0..release-20261109.0) escapes to host UID 0 with no non-default configuration. The runsc release is not exposed inside the sandbox, so patch status cannot be determined from here. Context: ${dev_note}." \
-    "If runsc predates release-20261130.0, code running in this sandbox can escape to root on the node, defeating the reason gVisor was chosen. The first DirectFS fix was bypassed on release day, so even 20261130.0 may need the follow-up." \
+    "If runsc predates release-20261130.0, code running in this sandbox can escape to root on the node, defeating the reason gVisor was chosen. The DirectFS flaw was fixed in release-20261116.0 (#15597), but a bypass of that fix was reported on 2026-12-02 and is still under vendor review — unconfirmed, so even 20261130.0 may need a further release." \
     "Precondition is running attacker-controlled code/image inside the sandbox — which an attacker with a foothold in this container already has. No public exploit listed for CVE-2026-96812; the chain has a public technical write-up." \
-    "1) On the node: 'runsc --version' (and the containerd-shim-runsc-v1 version) must be release-20261130.0 or later; take the follow-up release that completes the DirectFS fix. 2) Mitigating factors to confirm on the node (not observable from inside): DirectFS disabled (--directfs=false) removes the DirectFS link of the chain; the systrap links need the patched release. 3) Restrict which images can run under the gVisor RuntimeClass. 4) Note: host-kernel CVE results in this report are marked not-assessable because uname inside gVisor is synthetic — audit the node or a runc pod on the same node for kernel exposure." \
+    "1) On the node: 'runsc --version' (and the containerd-shim-runsc-v1 version) must be release-20261130.0 or later; track the DirectFS-bypass report (filed 2026-12-02, under vendor review) for any further release. 2) Mitigating factors to confirm on the node (not observable from inside): DirectFS disabled (--directfs=false) removes the DirectFS link of the chain; the systrap links need the patched release. 3) Restrict which images can run under the gVisor RuntimeClass. 4) Note: host-kernel CVE results in this report are marked not-assessable because uname inside gVisor is synthetic — audit the node or a runc pod on the same node for kernel exposure." \
     "gVisor signals: ${sig_str} | ${dev_note}"
   return 0
 }
@@ -7131,6 +7304,138 @@ check_glibc_output_charset() {
 # the kernel rejects it with ENOTCONN before any conversion on pre-fix
 # kernels, and the option is removed by the fix — recorded as supporting
 # evidence only. No connection, bind, listen or conversion ever happens.
+# ---------------------------------------------------------------------------
+# Check 77 — Dirty Wrap (CVE-2026-145930) kTLS reachability & mitigation
+# ---------------------------------------------------------------------------
+# Version/distro verdict comes from the CVE engine. This check decides whether
+# the bug is reachable from THIS container and tests each mitigating factor:
+#   - kTLS ULP blocked by seccomp/LSM                        -> mitigated
+#   - tls not loaded AND no way to load it from here         -> mitigated
+#       (loading paths: CAP_NET_ADMIN auto-load; unprivileged user namespaces,
+#        which let the exploit pull tls in via bonding)
+#   - tls loaded or built in (CONFIG_TLS=y; cannot be blocked)-> exposed
+# A host-side 'install tls /bin/false' is invisible from inside a container;
+# it is reported as "not verifiable here" rather than assumed.
+check_dirty_wrap_ktls() {
+  hdr "77. Dirty Wrap (CVE-2026-145930) — kTLS reachability & mitigation"
+  _ktls_probe
+  local userns; userns="$(get_state USERNS_RESTRICTED)"
+  local can_load="no" why=()
+  [[ "$KTLS_NETADMIN" == yes ]] && { can_load="yes"; why+=("CAP_NET_ADMIN (kernel auto-loads ULP modules)"); }
+  [[ "$userns" != true ]] && { can_load="yes"; why+=("unprivileged user namespaces not restricted (USERNS_RESTRICTED=${userns}) — exploit can pull tls in via bonding"); }
+  local why_s="none"; [[ ${#why[@]} -gt 0 ]] && why_s="$(IFS=';'; echo "${why[*]}")"
+  local dw_ev="tls module: ${KTLS_MODSTATE} | probe: ${KTLS_PROBE} (${KTLS_PROBE_DETAIL}) | CAP_NET_ADMIN=${KTLS_NETADMIN} | load paths from here: ${why_s}"
+  set_state KTLS_REACH "$KTLS_PROBE"
+  set_state KTLS_MODULE "$KTLS_MODSTATE"
+
+  local mtxt=""
+  if [[ "$KTLS_PROBE" == blocked ]]; then
+    mtxt="setsockopt(TCP_ULP,\"tls\") is denied here (seccomp/LSM) — the kTLS socket the exploit needs cannot be created"
+  elif [[ "$KTLS_MODSTATE" == unavailable && "$KTLS_PROBE" != reachable ]]; then
+    mtxt="kernel has no loadable-module support (no /proc/modules) and kTLS is not built in — the tls ULP cannot exist on this kernel"
+  elif [[ ( "$KTLS_PROBE" == absent || "$KTLS_PROBE" == skipped ) && "$KTLS_MODSTATE" == not-loaded && "$can_load" == no ]]; then
+    mtxt="tls module not loaded and no way to load it from this context (no CAP_NET_ADMIN, user namespaces restricted)"
+  fi
+
+  if [[ -n "$mtxt" ]]; then
+    set_state MITIGATION_CVE-2026-145930 "$mtxt"
+    ok "Dirty Wrap not reachable from here: ${mtxt}"
+    info "Protection is only as durable as the host: anything that later loads tls (bonding, kTLS offload in nginx/haproxy, another privileged pod) re-exposes every container on the node. Block it on the host: 'install tls /bin/false'."
+    add_finding "dirtywrap_ktls_reach" "INFO" \
+      "Dirty Wrap (CVE-2026-145930) — kTLS not reachable from this container (mitigated here)" \
+      "${mtxt}. The kernel-version verdict for CVE-2026-145930 is reported separately by the CVE engine and is downgraded to 'mitigated' on the strength of this test." \
+      "None from this container while the condition holds. Other containers on the same node may still be exposed, and the condition changes if anything loads the tls module later." \
+      "Read-only probe: one setsockopt(TCP_ULP) on a never-connected socket (rejected before any TLS state is created); skipped entirely where it could auto-load the module." \
+      "Patch the node kernel regardless. Make the condition durable on the host with 'install tls /bin/false' (a blacklist line alone is not enough — bonding pulls tls in) and verify with 'grep -w ^tls /proc/modules'." \
+      "$dw_ev"
+    return 0
+  fi
+
+  local sev title detail
+  case "$KTLS_MODSTATE:$KTLS_PROBE" in
+    builtin:*)
+      sev="HIGH"; title="Dirty Wrap precondition met: kTLS is built into the kernel (CONFIG_TLS=y) — module blocking cannot mitigate"
+      detail="/sys/module/tls exists without a /proc/modules entry, so tls is compiled in. 'install tls /bin/false' has no effect; only a kernel update (or a seccomp deny of TCP_ULP) closes CVE-2026-145930." ;;
+    loaded:reachable|loaded:untestable|loaded:skipped)
+      sev="HIGH"; title="Dirty Wrap precondition met: tls module is LOADED and kTLS is reachable from this container"
+      detail="The tls module is loaded on the node (as Ubuntu 22.04/24.04 and SLES do at boot) and setsockopt(TCP_ULP,\"tls\") reached it. This is exactly the configuration in which the public exploit escaped a default Docker container to host root." ;;
+    *:reachable)
+      sev="HIGH"; title="Dirty Wrap precondition met: kTLS is reachable from this container"
+      detail="setsockopt(TCP_ULP,\"tls\") reached the tls ULP (module state: ${KTLS_MODSTATE}). This is the configuration the public exploit needs." ;;
+    *)
+      sev="MEDIUM"; title="Dirty Wrap: tls module not loaded now, but loadable from this container"
+      detail="kTLS is not currently registered (${KTLS_PROBE}), but this context can load it: ${why_s}. On Debian/Proxmox the exploit loads tls itself through user namespaces, so 'not loaded' is not 'safe'. A host-side 'install tls /bin/false' would block this but cannot be seen from inside a container." ;;
+  esac
+  warn "$title"
+  add_finding "dirtywrap_ktls_reach" "$sev" "$title" \
+    "${detail} The kernel-version verdict for CVE-2026-145930 is reported by the CVE engine (fixed: 6.1.195 / 6.6.165 / 6.12.122 / 6.18.68 / 7.3.9 or the distro package)." \
+    "On an unpatched kernel: overwrite the page cache of any readable file (e.g. a setuid-root binary) -> root on the node; at least cross-container file tampering via shared image layers." \
+    "Public PoC (github.com/agusnicco/DirtyWrap); deterministic on >=6.5. Default Docker seccomp does not block the needed calls." \
+    "1) Patch the node kernel and reboot. 2) Until then, on the HOST: 'install tls /bin/false' in /etc/modprobe.d/, 'modprobe -r bonding tls', drop caches (check bonding and kTLS offload users first). 3) Restrict unprivileged user namespaces. 4) Deny setsockopt(TCP_ULP) in the pod seccomp profile for workloads that do not use kTLS. 5) After patching, drop caches/reboot to discard any tampered cached pages." \
+    "$dw_ev"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Check 78 — Sysbox runtime escape (CVE-2026-138002 "SyncJack")
+# ---------------------------------------------------------------------------
+# Detects Sysbox from inside the container: sysbox-fs mounts a FUSE file
+# system over /proc/sys (LXCFS, the other common FUSE procfs helper, never
+# covers /proc/sys); backups are a 'sysboxfs' mount source and mount roots
+# under /var/lib/sysbox. Then tests the mitigating factors observable here:
+#   - container root (the symlink swap needs it)
+#   - special volumes actually mounted (the sync-out path only exists for them)
+#   - inner Docker data-root traversal ('..' in daemon.json) — the companion
+#     GHSA-29f3-v999-h2q5 precondition and an indicator of a malicious image
+# The Sysbox release and the sysbox-fs/sysbox-mgr workaround flags are not
+# visible inside the container and are reported as "confirm on the node".
+check_sysbox_syncjack() {
+  hdr "78. Sysbox runtime escape (CVE-2026-138002 'SyncJack' + GHSA-29f3-v999-h2q5)"
+  set_state CVE_OWNER_CVE-2026-138002 "check 78"
+  local mi="${CEA_MOUNTINFO:-/proc/self/mountinfo}" sigs=()
+  awk '{for(i=7;i<=NF;i++) if($i=="-"){ if($5=="/proc/sys" && $(i+1) ~ /^fuse/) f=1; break}} END{exit !f}' "$mi" 2>/dev/null && sigs+=("FUSE file system mounted over /proc/sys (sysbox-fs)")
+  grep -q ' sysboxfs ' "$mi" 2>/dev/null && sigs+=("mount source 'sysboxfs'")
+  awk '$4 ~ /\/var\/lib\/sysbox\//{f=1} END{exit !f}' "$mi" 2>/dev/null && sigs+=("mount roots under /var/lib/sysbox (Sysbox special volumes)")
+
+  if [[ ${#sigs[@]} -eq 0 ]]; then
+    set_state SANDBOX_SYSBOX no
+    ok "Not running under Sysbox — CVE-2026-138002 does not apply to this container"
+    add_finding "cve_2026_138002_sysbox" "INFO" "Sysbox escape (CVE-2026-138002) — not applicable (Sysbox not detected)" \
+      "No sysbox-fs FUSE mount over /proc/sys, no 'sysboxfs' mount source and no /var/lib/sysbox mount roots were found." "N/A" "N/A" \
+      "None for this container. Docker Desktop with Enhanced Container Isolation also uses Sysbox (fixed in 4.101.0)." "Sysbox signals: none"
+    return 0
+  fi
+  set_state SANDBOX_SYSBOX yes
+  local sig_s; sig_s="$(printf '%s; ' "${sigs[@]}")"; sig_s="${sig_s%; }"
+  local uid sv dr="" drbad="" f
+  uid="$(id -u 2>/dev/null || echo unknown)"
+  sv="$(awk '$5 ~ /^\/var\/lib\/(docker|containerd|kubelet|k0s|rancher\/k3s|rancher\/rke2|buildkit)$/ {printf "%s ", $5}' "$mi" 2>/dev/null)"; sv="${sv% }"
+  f="${CEA_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+  if [[ -r "$f" ]]; then
+    dr="$(grep -oE '"data-root"[[:space:]]*:[[:space:]]*"[^"]*"' "$f" | head -1 | sed -E 's/.*"([^"]*)"$/\1/')"
+    [[ -n "$dr" && ( "$dr" == *..* || "$dr" != /* ) ]] && drbad="$dr"
+  fi
+  local ev="Sysbox signals: ${sig_s} | uid in container=${uid} | special-volume mounts: ${sv:-none} | inner daemon.json data-root=${dr:-unset}"
+  local sev title
+  if [[ -n "$drbad" ]]; then
+    sev=HIGH; title="Sysbox: inner Docker data-root '${drbad}' is not a clean absolute path — GHSA-29f3-v999-h2q5 traversal precondition / malicious-image indicator"
+  elif [[ "$uid" != 0 ]]; then
+    sev=LOW; title="Sysbox detected — CVE-2026-138002 needs container root; this process is uid ${uid} (confirm Sysbox version on the node)"
+  elif [[ -z "$sv" ]]; then
+    sev=LOW; title="Sysbox detected — no special volumes mounted, so the sync-out path is not in use here (confirm Sysbox version on the node)"
+  else
+    sev=MEDIUM; title="Sysbox detected with container root and special volume(s) ${sv} — confirm Sysbox CE ≥ 0.7.2 / EE ≥ 0.7.10 / Docker Desktop ≥ 4.101.0 (CVE-2026-138002)"
+  fi
+  case "$sev" in HIGH|MEDIUM) warn "$title" ;; *) ok "$title" ;; esac
+  add_finding "cve_2026_138002_sysbox" "$sev" "$title" \
+    "This container runs under Sysbox (${sig_s}). CVE-2026-138002 (CVSS v4 7.1): root inside the container can replace a special volume such as /var/lib/docker with a symlink to a host directory; when the container stops, sysbox-mgr syncs out with rsync --delete as host root and follows the link. GHSA-29f3-v999-h2q5 (sysbox-runc, no CVE): an image's inner daemon.json data-root containing '..' makes sync-in read outside the container at creation. Chained as 'SyncJack', they gave host root on a shared AI-agent cloud. Observed here: container uid=${uid}; special volumes mounted: ${sv:-none}; inner data-root: ${dr:-unset}. The Sysbox release cannot be read from inside the container." \
+    "Host root on the node (and every co-located tenant) on unpatched Sysbox. Sysbox's user namespace does not help: sysbox-mgr itself performs the privileged write." \
+    "Container root + a stop of the container triggers the write; the traversal needs only a crafted image. No public exploit or ITW reported (EPSS ~0.3%)." \
+    "1) Upgrade Sysbox CE to 0.7.2+, Sysbox EE to 0.7.10+, Docker Desktop (ECI) to 4.101.0+ — confirm with 'sysbox-runc --version' on the node. 2) If you cannot upgrade: sysbox-fs --allow-immutable-unmounts=false (blocks the symlink bug, not the traversal); sysbox-mgr --disable-inner-image-preload (blocks the symlink write, not the traversal read); reject images whose daemon.json data-root contains '..' or is not a clean absolute path. These flags are not visible from inside the container. 3) Rotate credentials reachable from affected nodes if untrusted tenants ran there." \
+    "$ev"
+  return 0
+}
+
 check_use_after_rebirth_posture() {
   hdr "76. Use-After-Rebirth posture (CVE-2026-143204 / CVE-2026-143466) — IPv6 reachability"
   local res="unknown" detail=""
@@ -7190,6 +7495,8 @@ check_calico_flexvolume
 check_k8s_controlplane_dec2026
 check_glibc_output_charset
 check_use_after_rebirth_posture
+check_dirty_wrap_ktls
+check_sysbox_syncjack
 
 run_cve_checks "$CVE_CONF"
 
